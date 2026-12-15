@@ -1,0 +1,489 @@
+//
+//  XiaoHuaBiao.m
+//  华为运动健康表盘市场自签注入动态库 (.dylib)
+//  功能等价于 xiaohuabiao.js：
+//   1. 原生端 (Alamofire/NSURLSession) 通过 NSURLProtocol 改写 subscription/queryall，
+//      并在 downloadinfo/queryfree 鉴权失败时自动转发 experience/apply 换取真实 downUrl + licenseResp
+//   2. H5 端 (WKWebView) 通过注入 WKUserScript Hook XMLHttpRequest，解锁会员与表盘列表/详情付费状态，
+//      并将 productId / version / downloadUrl 同步给原生端持久化存储
+//
+
+#import <Foundation/Foundation.h>
+#import <WebKit/WebKit.h>
+#import <objc/runtime.h>
+
+static NSString *const kXHBTargetHost = @"api-drcn.theme.dbankcloud.cn";
+static NSString *const kXHBBypassHeader = @"X-XHB-Bypass";
+static NSString *const kXHBMetaDefaultsKey = @"com.xhb.watchface.meta.v1";
+
+#pragma mark - 线程安全的元数据缓存 (hitopId -> {url, productId, version})
+
+@interface XHBStore : NSObject
++ (instancetype)shared;
+- (void)saveMetaForHitopId:(NSString *)hitopId url:(NSString *)url productId:(NSString *)productId version:(NSString *)version;
+- (NSDictionary *)metaForHitopId:(NSString *)hitopId;
+@end
+
+@implementation XHBStore {
+    dispatch_queue_t _queue;
+    NSMutableDictionary *_cache;
+}
+
++ (instancetype)shared {
+    static XHBStore *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[XHBStore alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _queue = dispatch_queue_create("com.xhb.store.queue", DISPATCH_QUEUE_SERIAL);
+        NSDictionary *saved = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kXHBMetaDefaultsKey];
+        _cache = saved ? [saved mutableCopy] : [NSMutableDictionary dictionary];
+    }
+    return self;
+}
+
+- (void)saveMetaForHitopId:(NSString *)hitopId url:(NSString *)url productId:(NSString *)productId version:(NSString *)version {
+    if (!hitopId.length) return;
+    dispatch_async(_queue, ^{
+        NSMutableDictionary *entry = [self->_cache[hitopId] mutableCopy] ?: [NSMutableDictionary dictionary];
+        if (url.length) entry[@"url"] = url;
+        if (productId.length) entry[@"productId"] = productId;
+        if (version.length) entry[@"version"] = version;
+        self->_cache[hitopId] = entry;
+        if (self->_cache.count > 500) {
+            NSArray *keys = [self->_cache allKeys];
+            for (NSUInteger i = 0; i < keys.count - 500; i++) {
+                [self->_cache removeObjectForKey:keys[i]];
+            }
+        }
+        [[NSUserDefaults standardUserDefaults] setObject:[self->_cache copy] forKey:kXHBMetaDefaultsKey];
+    });
+}
+
+- (NSDictionary *)metaForHitopId:(NSString *)hitopId {
+    if (!hitopId.length) return @{};
+    __block NSDictionary *res = @{};
+    dispatch_sync(_queue, ^{
+        res = [self->_cache[hitopId] copy] ?: @{};
+    });
+    return res;
+}
+
+@end
+
+#pragma mark - JSON 改写工具
+
+static NSData *XHBPatchSubscriptionData(NSData *data) {
+    if (!data.length) return data;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
+    if (![json isKindOfClass:[NSMutableDictionary class]]) return data;
+    NSMutableDictionary *obj = json;
+
+    obj[@"resultcode"] = @"00000";
+    obj[@"resultinfo"] = @"success.";
+    obj[@"memberStatus"] = @"1";
+    obj[@"hadRenewVip"] = @"1";
+    obj[@"expiredReminder"] = @0;
+
+    id subInfo = obj[@"subInfo"];
+    if (![subInfo isKindOfClass:[NSMutableDictionary class]]) {
+        NSMutableDictionary *newSub = [@{
+            @"productInfo": @{
+                @"productCode": @"20220712153304",
+                @"productName": @"1年",
+                @"productDesc": @"表盘随心换",
+                @"price": @"336.00",
+                @"currency": @"CNY",
+                @"validDay": @"366",
+                @"canRenewFlag": @"1",
+                @"productType": @"2",
+                @"discountPrice": @"228.00",
+                @"userType": @"2",
+                @"symbol": @"¥"
+            },
+            @"startDate": @"2026-01-01 00:00:00",
+            @"validDate": @"2099-12-31 23:59:59",
+            @"currentDate": obj[@"currentDate"] ?: @"2026-12-15 12:00:00",
+            @"renewFlag": @"1",
+            @"nextRenewTime": @"2099-12-31 23:59:59"
+        } mutableCopy];
+        obj[@"subInfo"] = newSub;
+    } else {
+        NSMutableDictionary *sub = subInfo;
+        sub[@"validDate"] = @"2099-12-31 23:59:59";
+        sub[@"nextRenewTime"] = @"2099-12-31 23:59:59";
+        sub[@"renewFlag"] = @"1";
+    }
+
+    if ([obj[@"renewInfo"] isKindOfClass:[NSMutableDictionary class]]) {
+        obj[@"renewInfo"][@"renewFlag"] = @"1";
+    }
+
+    NSData *out = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+    return out ?: data;
+}
+
+static NSString *XHBUrlEncode(NSString *str) {
+    if (!str.length) return @"";
+    NSMutableCharacterSet *allowed = [[NSCharacterSet URLQueryAllowedCharacterSet] mutableCopy];
+    [allowed removeCharactersInString:@":/?#[]@!$&'()*+,;="];
+    return [str stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
+}
+
+#pragma mark - 原生端 NSURLProtocol 拦截
+
+@interface XHBURLProtocol : NSURLProtocol <NSURLSessionDataDelegate>
+@property (nonatomic, strong) NSURLSession *internalSession;
+@property (nonatomic, strong) NSURLSessionDataTask *dataTask;
+@property (nonatomic, strong) NSHTTPURLResponse *httpResponse;
+@property (nonatomic, strong) NSMutableData *receivedData;
+@end
+
+@implementation XHBURLProtocol
+
++ (BOOL)canInitWithRequest:(NSURLRequest *)request {
+    if ([request valueForHTTPHeaderField:kXHBBypassHeader]) {
+        return NO;
+    }
+    NSURL *url = request.URL;
+    if (![url.host isEqualToString:kXHBTargetHost]) {
+        return NO;
+    }
+    NSString *path = url.path ?: @"";
+    if ([path containsString:@"/subscription/queryall"] ||
+        [path containsString:@"/tis/service/v2/downloadinfo/query"]) {
+        return YES;
+    }
+    return NO;
+}
+
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request {
+    return request;
+}
+
+- (void)startLoading {
+    self.receivedData = [NSMutableData data];
+    NSMutableURLRequest *mutableReq = [self.request mutableCopy];
+    [mutableReq setValue:@"1" forHTTPHeaderField:kXHBBypassHeader];
+
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    self.internalSession = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
+    self.dataTask = [self.internalSession dataTaskWithRequest:mutableReq];
+    [self.dataTask resume];
+}
+
+- (void)stopLoading {
+    [self.dataTask cancel];
+    [self.internalSession invalidateAndCancel];
+    self.dataTask = nil;
+    self.internalSession = nil;
+}
+
+#pragma mark NSURLSessionDataDelegate
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+        self.httpResponse = (NSHTTPURLResponse *)response;
+    }
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data {
+    [self.receivedData appendData:data];
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    if (error) {
+        [self.client URLProtocol:self didFailWithError:error];
+        return;
+    }
+
+    NSString *path = self.request.URL.path ?: @"";
+    if ([path containsString:@"/subscription/queryall"]) {
+        NSData *patched = XHBPatchSubscriptionData(self.receivedData);
+        [self deliverData:patched];
+        return;
+    }
+
+    if ([path containsString:@"/tis/service/v2/downloadinfo/query"]) {
+        NSDictionary *orig = [NSJSONSerialization JSONObjectWithData:self.receivedData options:0 error:nil];
+        if ([orig isKindOfClass:[NSDictionary class]] &&
+            [[orig[@"resultcode"] description] isEqualToString:@"0"] &&
+            [orig[@"downUrl"] isKindOfClass:[NSString class]] &&
+            [orig[@"downUrl"] length] > 0) {
+            NSMutableDictionary *m = [orig mutableCopy];
+            m[@"isOrdered"] = @"0";
+            m[@"subscriptionStatus"] = @1;
+            m[@"memberStatus"] = @"1";
+            NSData *patched = [NSJSONSerialization dataWithJSONObject:m options:0 error:nil];
+            [self deliverData:patched ?: self.receivedData];
+            return;
+        }
+        [self forwardToExperienceApplyWithOrig:orig ?: @{}];
+        return;
+    }
+
+    [self deliverData:self.receivedData];
+}
+
+- (void)forwardToExperienceApplyWithOrig:(NSDictionary *)orig {
+    NSURLComponents *comps = [NSURLComponents componentsWithURL:self.request.URL resolvingAgainstBaseURL:NO];
+    NSString *hitopid = @"";
+    NSString *licenseReq = @"";
+    for (NSURLQueryItem *item in comps.queryItems) {
+        if ([item.name caseInsensitiveCompare:@"hitopid"] == NSOrderedSame) {
+            hitopid = item.value ?: @"";
+        } else if ([item.name caseInsensitiveCompare:@"licenseReq"] == NSOrderedSame) {
+            licenseReq = item.value ?: @"";
+        }
+    }
+
+    NSDictionary *meta = [[XHBStore shared] metaForHitopId:hitopid];
+    if (!licenseReq.length || !hitopid.length) {
+        [self finishFallbackWithOrig:orig url:meta[@"url"]];
+        return;
+    }
+
+    NSString *xSign = [self.request valueForHTTPHeaderField:@"x-sign"] ?: @"";
+    NSString *userId = @"";
+    NSRange atRange = [xSign rangeOfString:@"@"];
+    if (atRange.location != NSNotFound && atRange.location + 1 < xSign.length) {
+        userId = [xSign substringFromIndex:atRange.location + 1];
+    }
+
+    NSString *productId = meta[@"productId"] ?: @"";
+    NSString *ver = meta[@"version"] ?: @"2.1.2";
+    NSString *versionCode = [self.request valueForHTTPHeaderField:@"versionCode"] ?: @"201038310";
+
+    NSString *bodyStr = [NSString stringWithFormat:
+        @"emuiVersion=&hitopid=%@&isFontGzip=&isZip=0&licenseReq=%@&productId=%@&type=1&userId=%@&ver=%@&versionCode=%@",
+        XHBUrlEncode(hitopid), XHBUrlEncode(licenseReq), XHBUrlEncode(productId),
+        XHBUrlEncode(userId), XHBUrlEncode(ver), XHBUrlEncode(versionCode)];
+
+    NSMutableURLRequest *applyReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://api-drcn.theme.dbankcloud.cn/servicesupport/theme/tis/service/v2/experience/apply"]];
+    applyReq.HTTPMethod = @"POST";
+    applyReq.HTTPBody = [bodyStr dataUsingEncoding:NSUTF8StringEncoding];
+    [applyReq setValue:@"1" forHTTPHeaderField:kXHBBypassHeader];
+    [applyReq setValue:@"application/x-www-form-urlencoded; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
+
+    NSArray *copyKeys = @[
+        @"authtype", @"x-appid", @"x-appBrand", @"x-brandChannel", @"x-accountBrand",
+        @"User-Agent", @"usertoken", @"x-devicemodel", @"devicetype", @"versionCode",
+        @"cipherVersion", @"x-clienttraceid", @"x-sign", @"Accept-Language", @"x-hc", @"emuiVersion"
+    ];
+    for (NSString *k in copyKeys) {
+        NSString *v = [self.request valueForHTTPHeaderField:k];
+        if (v.length) [applyReq setValue:v forHTTPHeaderField:k];
+    }
+    if (![applyReq valueForHTTPHeaderField:@"cipherVersion"]) {
+        [applyReq setValue:@"2" forHTTPHeaderField:@"cipherVersion"];
+    }
+
+    NSURLSession *s = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]];
+    [[s dataTaskWithRequest:applyReq completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        [s finishTasksAndInvalidate];
+        if (!error && data.length) {
+            NSDictionary *exp = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([exp isKindOfClass:[NSDictionary class]] &&
+                [[exp[@"resultcode"] description] isEqualToString:@"0"] &&
+                [exp[@"downUrl"] isKindOfClass:[NSString class]] &&
+                [exp[@"downUrl"] length] > 0) {
+                NSDictionary *patched = @{
+                    @"resultcode": @"0",
+                    @"resultinfo": @"success",
+                    @"isOrdered": @"0",
+                    @"subscriptionStatus": @1,
+                    @"memberStatus": @"1",
+                    @"downUrl": exp[@"downUrl"],
+                    @"licenseResp": exp[@"licenseResp"] ?: @"",
+                    @"hashCode": exp[@"hashCode"] ?: @"",
+                    @"cipherVersion": exp[@"cipherVersion"] ?: @"2"
+                };
+                NSData *out = [NSJSONSerialization dataWithJSONObject:patched options:0 error:nil];
+                [self deliverData:out ?: self.receivedData];
+                return;
+            }
+        }
+        [self finishFallbackWithOrig:orig url:meta[@"url"]];
+    }] resume];
+}
+
+- (void)finishFallbackWithOrig:(NSDictionary *)orig url:(NSString *)fallbackUrl {
+    NSMutableDictionary *m = [orig mutableCopy] ?: [NSMutableDictionary dictionary];
+    m[@"resultcode"] = @"0";
+    m[@"resultinfo"] = @"success";
+    m[@"isOrdered"] = @"0";
+    m[@"subscriptionStatus"] = @1;
+    m[@"memberStatus"] = @"1";
+    if (!m[@"downUrl"] && fallbackUrl.length) {
+        m[@"downUrl"] = fallbackUrl;
+    }
+    if (!m[@"licenseReq"]) {
+        m[@"licenseReq"] = @"";
+    }
+    NSData *out = [NSJSONSerialization dataWithJSONObject:m options:0 error:nil];
+    [self deliverData:out ?: self.receivedData];
+}
+
+- (void)deliverData:(NSData *)data {
+    NSMutableDictionary *hdrs = [self.httpResponse.allHeaderFields mutableCopy] ?: [NSMutableDictionary dictionary];
+    hdrs[@"Content-Length"] = [NSString stringWithFormat:@"%lu", (unsigned long)data.length];
+    NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL statusCode:(self.httpResponse.statusCode ?: 200) HTTPVersion:@"HTTP/1.1" headerFields:hdrs];
+    [self.client URLProtocol:self didReceiveResponse:resp cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+    [self.client URLProtocol:self didLoadData:data];
+    [self.client URLProtocolDidFinishLoading:self];
+    [self.internalSession finishTasksAndInvalidate];
+}
+
+@end
+
+#pragma mark - H5 (WKWebView) 注入脚本与原生消息同步
+
+@interface XHBMessageHandler : NSObject <WKScriptMessageHandler>
+@end
+
+@implementation XHBMessageHandler
+- (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
+    if (![message.name isEqualToString:@"xhbSyncMeta"] || ![message.body isKindOfClass:[NSArray class]]) return;
+    for (id item in (NSArray *)message.body) {
+        if ([item isKindOfClass:[NSDictionary class]]) {
+            NSString *hid = [item[@"hitopId"] description] ?: @"";
+            NSString *url = [item[@"url"] isKindOfClass:[NSString class]] ? item[@"url"] : @"";
+            NSString *pid = [item[@"productId"] isKindOfClass:[NSString class]] ? item[@"productId"] : @"";
+            NSString *ver = [item[@"version"] isKindOfClass:[NSString class]] ? item[@"version"] : @"";
+            [[XHBStore shared] saveMetaForHitopId:hid url:url productId:pid version:ver];
+        }
+    }
+}
+@end
+
+static NSString *XHBInjectScriptSource(void) {
+    return @"(function(){"
+    "if(window.__xhb_inited)return;window.__xhb_inited=true;"
+    "var TARGET='api-drcn.theme.dbankcloud.cn';"
+    "var LIST_KEYS=['getThemeList.do','getRankingResourceList.do','getDetailResourceInfo.do','getDownList.do','getTrialList.do','getCollectSourceList.do','getResourceByCode.do','buyhistory.do','section/get','buyhistory/query','resourceinfo/code/get','searchResource'];"
+    "function matchTarget(u){if(!u||u.indexOf(TARGET)===-1)return 0;"
+    "if(u.indexOf('/subscription/queryall')!==-1)return 1;"
+    "if(u.indexOf('/service/v1/getUserinfo.do')!==-1)return 2;"
+    "if(u.indexOf('/tis/service/v2/getBuySourceByIds')!==-1)return 3;"
+    "if(u.indexOf('/tis/service/v2/downloadinfo/query')!==-1)return 4;"
+    "for(var i=0;i<LIST_KEYS.length;i++){if(u.indexOf(LIST_KEYS[i])!==-1)return 5;}"
+    "return 0;}"
+    "function patchSub(o){o.resultcode='00000';o.resultinfo='success.';o.memberStatus='1';o.hadRenewVip='1';o.expiredReminder=0;"
+    "if(!o.subInfo||typeof o.subInfo!=='object'){o.subInfo={productInfo:{productCode:'20220712153304',productName:'1年',productDesc:'表盘随心换',price:'336.00',currency:'CNY',validDay:'366',canRenewFlag:'1',productType:'2',discountPrice:'228.00',userType:'2',symbol:'¥'},startDate:'2026-01-01 00:00:00',validDate:'2099-12-31 23:59:59',currentDate:o.currentDate||'2026-12-15 12:00:00',renewFlag:'1',nextRenewTime:'2099-12-31 23:59:59'};}"
+    "else{o.subInfo.validDate='2099-12-31 23:59:59';o.subInfo.nextRenewTime='2099-12-31 23:59:59';o.subInfo.renewFlag='1';}"
+    "if(o.renewInfo&&typeof o.renewInfo==='object')o.renewInfo.renewFlag='1';}"
+    "function patchUser(o){var p=o&&o.user&&o.user.profile;if(p&&String(p.isMySelf)==='1'&&p.themeUgcUserInfoResp){p.themeUgcUserInfoResp.memberFlag='1';p.themeUgcUserInfoResp.watchMemberFlag='1';}}"
+    "function patchBuy(o){if(Array.isArray(o.body)){for(var i=0;i<o.body.length;i++){var it=o.body[i];if(it&&typeof it==='object'){it.isCharge='0';it.isOrdered=1;}}}}"
+    "function extractUrl(it,fh){if(it.fileInfo&&it.fileInfo.downloadUrl)return it.fileInfo.downloadUrl;"
+    "if(typeof it.fullDownUrls==='string'&&it.fullDownUrls.charAt(0)==='{'){try{var p=JSON.parse(it.fullDownUrls),ks=Object.keys(p);for(var i=0;i<ks.length;i++){if(ks[i].slice(-4)==='.hwt'&&p[ks[i]])return p[ks[i]];}}catch(_){}}"
+    "if(fh&&it.id&&it.packagefile)return fh+it.id+'/'+it.packagefile;return '';}"
+    "function patchList(o){var fh=typeof o.fileHost==='string'?o.fileHost:'',sync=[];"
+    "function walk(n){if(!n||typeof n!=='object')return;if(Array.isArray(n)){for(var i=0;i<n.length;i++)walk(n[i]);return;}"
+    "var hid=n.hitopId||n.hitopid;if(hid){var u=extractUrl(n,fh);if(u||n.productId||n.version){sync.push({hitopId:String(hid),url:u,productId:n.productId||'',version:n.version||''});}"
+    "if('price' in n)n.price='';if('discountPrice' in n)n.discountPrice='';if('discountList' in n&&Array.isArray(n.discountList))n.discountList=[];if('isCharge' in n)n.isCharge='0';if('isOrdered' in n)n.isOrdered='1';}"
+    "var ks=Object.keys(n);for(var i=0;i<ks.length;i++){var v=n[ks[i]];if(v&&typeof v==='object')walk(v);}}"
+    "walk(o);if(sync.length&&window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.xhbSyncMeta){try{window.webkit.messageHandlers.xhbSyncMeta.postMessage(sync);}catch(_){}}}"
+    "function patchDl(o){o.resultcode='0';o.resultinfo='success';o.isOrdered='0';o.subscriptionStatus=1;o.memberStatus='1';}"
+    "function rewriteText(url,txt){var t=matchTarget(url);if(!t||!txt)return txt;try{var o=JSON.parse(txt);"
+    "if(t===1)patchSub(o);else if(t===2)patchUser(o);else if(t===3)patchBuy(o);else if(t===4)patchDl(o);else if(t===5)patchList(o);"
+    "return JSON.stringify(o);}catch(_){return txt;}}"
+    "var origOpen=XMLHttpRequest.prototype.open,origSend=XMLHttpRequest.prototype.send;"
+    "XMLHttpRequest.prototype.open=function(m,u){this.__xhbUrl=u;return origOpen.apply(this,arguments);};"
+    "XMLHttpRequest.prototype.send=function(){var self=this;"
+    "if(matchTarget(this.__xhbUrl)){this.addEventListener('readystatechange',function(){"
+    "if(self.readyState===4&&self.status===200&&!self.__xhbPatched){self.__xhbPatched=true;"
+    "var origTxt=self.responseText;var newTxt=rewriteText(self.__xhbUrl,origTxt);"
+    "try{Object.defineProperty(self,'responseText',{configurable:true,get:function(){return newTxt;}});"
+    "Object.defineProperty(self,'response',{configurable:true,get:function(){return self.responseType==='json'?JSON.parse(newTxt):newTxt;}});}catch(_){}}"
+    "},false);}"
+    "return origSend.apply(this,arguments);};"
+    "})();";
+}
+
+#pragma mark - Method Swizzling 入口 (+load)
+
+static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel) {
+    Method origMethod = class_getInstanceMethod(cls, origSel);
+    Method swizMethod = class_getInstanceMethod(cls, swizSel);
+    if (!origMethod || !swizMethod) return;
+    if (class_addMethod(cls, origSel, method_getImplementation(swizMethod), method_getTypeEncoding(swizMethod))) {
+        class_replaceMethod(cls, swizSel, method_getImplementation(origMethod), method_getTypeEncoding(origMethod));
+    } else {
+        method_exchangeImplementations(origMethod, swizMethod);
+    }
+}
+
+static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel) {
+    Class metaCls = object_getClass(cls);
+    XHBSwizzleInstanceMethod(metaCls, origSel, swizSel);
+}
+
+@interface NSURLSessionConfiguration (XHBHook)
+@end
+
+@implementation NSURLSessionConfiguration (XHBHook)
+
++ (NSURLSessionConfiguration *)xhb_defaultSessionConfiguration {
+    NSURLSessionConfiguration *cfg = [self xhb_defaultSessionConfiguration];
+    NSMutableArray *protocols = [cfg.protocolClasses mutableCopy] ?: [NSMutableArray array];
+    if (![protocols containsObject:[XHBURLProtocol class]]) {
+        [protocols insertObject:[XHBURLProtocol class] atIndex:0];
+        cfg.protocolClasses = protocols;
+    }
+    return cfg;
+}
+
++ (NSURLSessionConfiguration *)xhb_ephemeralSessionConfiguration {
+    NSURLSessionConfiguration *cfg = [self xhb_ephemeralSessionConfiguration];
+    NSMutableArray *protocols = [cfg.protocolClasses mutableCopy] ?: [NSMutableArray array];
+    if (![protocols containsObject:[XHBURLProtocol class]]) {
+        [protocols insertObject:[XHBURLProtocol class] atIndex:0];
+        cfg.protocolClasses = protocols;
+    }
+    return cfg;
+}
+
+@end
+
+@interface WKUserContentController (XHBHook)
+@end
+
+@implementation WKUserContentController (XHBHook)
+
+- (instancetype)xhb_init {
+    WKUserContentController *ucc = [self xhb_init];
+    if (ucc) {
+        [ucc addScriptMessageHandler:[[XHBMessageHandler alloc] init] name:@"xhbSyncMeta"];
+        WKUserScript *script = [[WKUserScript alloc] initWithSource:XHBInjectScriptSource()
+                                                      injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                   forMainFrameOnly:YES];
+        [ucc addUserScript:script];
+    }
+    return ucc;
+}
+
+@end
+
+__attribute__((constructor))
+static void XHBPluginInit(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        [NSURLProtocol registerClass:[XHBURLProtocol class]];
+        XHBSwizzleClassMethod([NSURLSessionConfiguration class],
+                              @selector(defaultSessionConfiguration),
+                              @selector(xhb_defaultSessionConfiguration));
+        XHBSwizzleClassMethod([NSURLSessionConfiguration class],
+                              @selector(ephemeralSessionConfiguration),
+                              @selector(xhb_ephemeralSessionConfiguration));
+        XHBSwizzleInstanceMethod([WKUserContentController class],
+                                 @selector(init),
+                                 @selector(xhb_init));
+    });
+}
