@@ -441,6 +441,25 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
             if (!list) list = [NSMutableDictionary dictionary];
             [list setObject:version forKey:hitopId];
             [self setValue:list forKey:@"watchFaceInstalledList"];
+
+            // 同时写入持久化 Store：getCurrentWatchFaceInfo -> watchFaceIdStore。
+            // 该字段是本地表盘列表（逗号分隔 hitopId_version）的真实数据源，
+            // 写内存字典只能撑本次运行，杀进程重开后仍会丢记录。
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            NSMutableDictionary *info = [[ud objectForKey:@"getCurrentWatchFaceInfo"] mutableCopy];
+            if (!info) info = [NSMutableDictionary dictionary];
+
+            NSString *store = [info objectForKey:@"watchFaceIdStore"];
+            if (![store isKindOfClass:[NSString class]]) store = @"";
+            NSString *entry = [NSString stringWithFormat:@"%@_%@", hitopId, version];
+
+            NSMutableArray<NSString *> *items = [[store componentsSeparatedByString:@","] mutableCopy];
+            [items removeObject:@""];
+            if (![items containsObject:entry]) {
+                [items addObject:entry];
+            }
+            info[@"watchFaceIdStore"] = [items componentsJoinedByString:@","];
+            [ud setObject:info forKey:@"getCurrentWatchFaceInfo"];
         }
     } @catch (NSException *exception) {}
 
