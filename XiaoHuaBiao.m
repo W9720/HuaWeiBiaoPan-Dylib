@@ -422,7 +422,7 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 - (id)xhb_judgeIsVerifySignWith:(id)model
                     operateType:(NSInteger)operateType
                    verifyResult:(id)callback {
-    return [self xhb_judgeIsVerifySignWith:model operateType:operateType verifyResult:callback];
+    return [self xhb_judgeIsVerifySignWith:model operateType:1 verifyResult:callback];
 }
 
 - (BOOL)xhb_isSupportedMemberSign {
