@@ -425,6 +425,10 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
     return [self xhb_judgeIsVerifySignWith:model operateType:1 verifyResult:callback];
 }
 
+- (BOOL)xhb_isSupportedMemberSign {
+    return YES;
+}
+
 @end
 
 #pragma mark - Method Swizzling 入口 (+load)
@@ -435,8 +439,18 @@ static void XHBInstallVerifyHook(void) {
         Class interactor = NSClassFromString(@"HWWatchFaceInteractor");
         SEL originalSelector = NSSelectorFromString(@"judgeIsVerifySignWith:operateType:verifyResult:");
         SEL replacementSelector = @selector(xhb_judgeIsVerifySignWith:operateType:verifyResult:);
-        if (!interactor || !class_getInstanceMethod(interactor, originalSelector)) return;
-        XHBSwizzleInstanceMethod(interactor, originalSelector, replacementSelector);
+        if (interactor && class_getInstanceMethod(interactor, originalSelector)) {
+            XHBSwizzleInstanceMethod(interactor, originalSelector, replacementSelector);
+        }
+
+        // 会员签名支持性判断：真机返回 NO 时，App 启动会回滚会员表盘到默认表盘。
+        // 与 memberStatus=1 保持一致，恒返回 YES。
+        Class manager = NSClassFromString(@"HWWatchFaceManager");
+        SEL supportOrig = NSSelectorFromString(@"isSupportedMemberSign");
+        SEL supportSwiz = @selector(xhb_isSupportedMemberSign);
+        if (manager && class_getInstanceMethod(manager, supportOrig)) {
+            XHBSwizzleInstanceMethod(manager, supportOrig, supportSwiz);
+        }
     });
 }
 
