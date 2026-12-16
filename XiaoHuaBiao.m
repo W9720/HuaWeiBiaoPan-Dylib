@@ -422,12 +422,19 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 - (id)xhb_judgeIsVerifySignWith:(id)model
                     operateType:(NSInteger)operateType
                    verifyResult:(id)callback {
-    return [self xhb_judgeIsVerifySignWith:model operateType:1 verifyResult:callback];
+    return [self xhb_judgeIsVerifySignWith:model operateType:operateType verifyResult:callback];
 }
 
 - (BOOL)xhb_isSupportedMemberSign {
     return YES;
 }
+
+- (void)xhb_recycleToPresetWatchFaceInfo {}
+- (void)xhb_setDefaultWatchFaceWhenMembershipExpired {}
+- (void)xhb_deleteMembershipFreeWatchFaceIfUserNotMember {}
+- (void)xhb_deleteMembershipFreeIfUserNotMember {}
+- (void)xhb_memberExpiredToTryoutWatchFaceInfo {}
+- (void)xhb_memberExpiredToPayWatchFaceInfo {}
 
 @end
 
@@ -450,6 +457,28 @@ static void XHBInstallVerifyHook(void) {
         SEL supportSwiz = @selector(xhb_isSupportedMemberSign);
         if (manager && class_getInstanceMethod(manager, supportOrig)) {
             XHBSwizzleInstanceMethod(manager, supportOrig, supportSwiz);
+        }
+
+        // 回滚路径兜底：会员状态与签名支持已强制为“有效”，任何分支都不允许回收会员表盘。
+        NSDictionary<NSString *, NSString *> *noopMap = @{
+            @"recycleToPresetWatchFaceInfo": @"xhb_recycleToPresetWatchFaceInfo",
+            @"setDefaultWatchFaceWhenMembershipExpired": @"xhb_setDefaultWatchFaceWhenMembershipExpired",
+            @"deleteMembershipFreeWatchFaceIfUserNotMember": @"xhb_deleteMembershipFreeWatchFaceIfUserNotMember",
+            @"deleteMembershipFreeIfUserNotMember": @"xhb_deleteMembershipFreeIfUserNotMember",
+            @"memberExpiredToTryoutWatchFaceInfo": @"xhb_memberExpiredToTryoutWatchFaceInfo",
+            @"memberExpiredToPayWatchFaceInfo": @"xhb_memberExpiredToPayWatchFaceInfo"
+        };
+        NSArray<NSString *> *noopClasses = @[@"HWWatchFaceInteractor", @"HWWatchFaceManager"];
+        for (NSString *className in noopClasses) {
+            Class cls = NSClassFromString(className);
+            if (!cls) continue;
+            [noopMap enumerateKeysAndObjectsUsingBlock:^(NSString *origName, NSString *swizName, BOOL *stop) {
+                SEL origSel = NSSelectorFromString(origName);
+                SEL swizSel = NSSelectorFromString(swizName);
+                if (class_getInstanceMethod(cls, origSel)) {
+                    XHBSwizzleInstanceMethod(cls, origSel, swizSel);
+                }
+            }];
         }
     });
 }
