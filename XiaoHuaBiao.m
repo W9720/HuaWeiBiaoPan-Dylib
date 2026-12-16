@@ -409,6 +409,8 @@ static NSString *XHBInjectScriptSource(void) {
 
 #pragma mark - 安装签名校验（按表盘运行时解析，避免全局类Hook）
 
+static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
+
 @interface NSObject (XHBWatchFaceInstall)
 - (id)xhb_judgeIsVerifySignWith:(id)model
                     operateType:(NSInteger)operateType
