@@ -425,10 +425,13 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 - (BOOL)xhb_isNeedCheckMemberSourceRecycleWhenDeviceDisconnection;
 - (void)xhb_handleMemberSourceRecycleWhenDeviceDisconnection;
 - (void)xhb_tryHandleTransmitDialRecycleResult:(id)info393;
-- (id)xhb_getMemberExpiredWatchFaceIdStore;
+- (id)xhb_getMemberExpiredWatchFaceIdStore:(id)arg;
 - (void)xhb_transmitGetMemberExpiredWatchFaceIdStore;
 - (id)xhb_recycleHitopid;
 - (void)xhb_setRecycleHitopid:(id)hitopId;
+- (BOOL)xhb_trialActive;
+- (void)xhb_trialSetActive:(id)active;
+- (void)xhb_notifyWatchExpireWithWatchname:(id)watchname;
 @end
 
 @implementation NSObject (XHBWatchFaceInstall)
@@ -474,6 +477,21 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
             info[@"watchFaceIdStore"] = [items componentsJoinedByString:@","];
             // 把当前表盘也指向刚装上的表盘，避免“当前表盘”字段仍是旧值。
             info[@"currentWatchFaceId"] = entry;
+
+            // purchasedInfo 为空会导致会员表盘不进“已购买”列表，本地列表不显示。
+            // 安装成功后把 entry 追加进 purchasedInfo 数组。
+            id purchased = info[@"purchasedInfo"];
+            NSMutableArray<NSString *> *purchasedItems = nil;
+            if ([purchased isKindOfClass:[NSArray class]]) {
+                purchasedItems = [purchased mutableCopy];
+            } else {
+                purchasedItems = [NSMutableArray array];
+            }
+            if (![purchasedItems containsObject:entry]) {
+                [purchasedItems addObject:entry];
+            }
+            info[@"purchasedInfo"] = purchasedItems;
+
             [ud setObject:info forKey:@"getCurrentWatchFaceInfo"];
             // 立即落盘，防止进程被杀时 NSUserDefaults 尚未同步而丢记录。
             [ud synchronize];
@@ -500,12 +518,20 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 - (void)xhb_tryHandleTransmitDialRecycleResult:(id)info393 {}
 
 // 会员过期表盘清理：返回空数组，让过期清理逻辑无对象可清。
-- (id)xhb_getMemberExpiredWatchFaceIdStore { return @[]; }
+// 原方法签名带 1 个参数，之前误写为无参，导致 swizzle 无法匹配。
+- (id)xhb_getMemberExpiredWatchFaceIdStore:(id)arg { return @[]; }
 - (void)xhb_transmitGetMemberExpiredWatchFaceIdStore {}
 
 // 回收 ID 存储：回收 ID 恒为空，回收动作无目标。
 - (id)xhb_recycleHitopid { return nil; }
 - (void)xhb_setRecycleHitopid:(id)hitopId {}
+
+// 试用机制：active 恒返回 NO，setActive: 置空，让 App 永不把会员表盘判为“试用中”。
+- (BOOL)xhb_trialActive { return NO; }
+- (void)xhb_trialSetActive:(id)active {}
+
+// 试用过期通知：置空，不向手表下发“试用到期回滚默认表盘”通知。
+- (void)xhb_notifyWatchExpireWithWatchname:(id)watchname {}
 
 @end
 
@@ -548,6 +574,30 @@ static void XHBInstallVerifyHook(void) {
             @"recycleHitopid": @"xhb_recycleHitopid",
             @"setRecycleHitopid:": @"xhb_setRecycleHitopid:"
         };
+
+        // 试用链路 Hook：Trial.active / Trial.setActive: / WFTrialExpireNotification.notifyWatchExpireWithWatchname:
+        // 防止会员表盘被降级成试用安装，试用到期后回滚默认表盘。
+        Class trialCls = NSClassFromString(@"WatchFaceSDK.Trial");
+        if (trialCls) {
+            SEL activeOrig = NSSelectorFromString(@"active");
+            SEL activeSwiz = @selector(xhb_trialActive);
+            if (class_getInstanceMethod(trialCls, activeOrig)) {
+                XHBSwizzleInstanceMethod(trialCls, activeOrig, activeSwiz);
+            }
+            SEL setActiveOrig = NSSelectorFromString(@"setActive:");
+            SEL setActiveSwiz = @selector(xhb_trialSetActive:);
+            if (class_getInstanceMethod(trialCls, setActiveOrig)) {
+                XHBSwizzleInstanceMethod(trialCls, setActiveOrig, setActiveSwiz);
+            }
+        }
+        Class trialNotifyCls = NSClassFromString(@"WatchFaceSDK.WFTrialExpireNotification");
+        if (trialNotifyCls) {
+            SEL notifyOrig = NSSelectorFromString(@"notifyWatchExpireWithWatchname:");
+            SEL notifySwiz = @selector(xhb_notifyWatchExpireWithWatchname:);
+            if (class_getInstanceMethod(trialNotifyCls, notifyOrig)) {
+                XHBSwizzleInstanceMethod(trialNotifyCls, notifyOrig, notifySwiz);
+            }
+        }
         NSArray<NSString *> *noopClasses = @[@"HWWatchFaceInteractor", @"HWWatchFaceManager"];
         for (NSString *className in noopClasses) {
             Class cls = NSClassFromString(className);
