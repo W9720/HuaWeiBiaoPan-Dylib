@@ -422,6 +422,13 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 - (void)xhb_deleteMembershipFreeIfUserNotMember;
 - (void)xhb_memberExpiredToTryoutWatchFaceInfo;
 - (void)xhb_memberExpiredToPayWatchFaceInfo;
+- (BOOL)xhb_isNeedCheckMemberSourceRecycleWhenDeviceDisconnection;
+- (void)xhb_handleMemberSourceRecycleWhenDeviceDisconnection;
+- (void)xhb_tryHandleTransmitDialRecycleResult:(id)info393;
+- (id)xhb_getMemberExpiredWatchFaceIdStore;
+- (void)xhb_transmitGetMemberExpiredWatchFaceIdStore;
+- (id)xhb_recycleHitopid;
+- (void)xhb_setRecycleHitopid:(id)hitopId;
 @end
 
 @implementation NSObject (XHBWatchFaceInstall)
@@ -487,6 +494,19 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 - (void)xhb_memberExpiredToTryoutWatchFaceInfo {}
 - (void)xhb_memberExpiredToPayWatchFaceInfo {}
 
+// 设备断开/手表回传触发的自动回收路径：一律禁止，避免后台静默回滚。
+- (BOOL)xhb_isNeedCheckMemberSourceRecycleWhenDeviceDisconnection { return NO; }
+- (void)xhb_handleMemberSourceRecycleWhenDeviceDisconnection {}
+- (void)xhb_tryHandleTransmitDialRecycleResult:(id)info393 {}
+
+// 会员过期表盘清理：返回空数组，让过期清理逻辑无对象可清。
+- (id)xhb_getMemberExpiredWatchFaceIdStore { return @[]; }
+- (void)xhb_transmitGetMemberExpiredWatchFaceIdStore {}
+
+// 回收 ID 存储：回收 ID 恒为空，回收动作无目标。
+- (id)xhb_recycleHitopid { return nil; }
+- (void)xhb_setRecycleHitopid:(id)hitopId {}
+
 @end
 
 #pragma mark - Method Swizzling 入口 (+load)
@@ -519,7 +539,14 @@ static void XHBInstallVerifyHook(void) {
             @"deleteMembershipFreeWatchFaceIfUserNotMember": @"xhb_deleteMembershipFreeWatchFaceIfUserNotMember",
             @"deleteMembershipFreeIfUserNotMember": @"xhb_deleteMembershipFreeIfUserNotMember",
             @"memberExpiredToTryoutWatchFaceInfo": @"xhb_memberExpiredToTryoutWatchFaceInfo",
-            @"memberExpiredToPayWatchFaceInfo": @"xhb_memberExpiredToPayWatchFaceInfo"
+            @"memberExpiredToPayWatchFaceInfo": @"xhb_memberExpiredToPayWatchFaceInfo",
+            @"isNeedCheckMemberSourceRecycleWhenDeviceDisconnection": @"xhb_isNeedCheckMemberSourceRecycleWhenDeviceDisconnection",
+            @"handleMemberSourceRecycleWhenDeviceDisconnection": @"xhb_handleMemberSourceRecycleWhenDeviceDisconnection",
+            @"tryHandleTransmitDialRecycleResult:info393:": @"xhb_tryHandleTransmitDialRecycleResult:",
+            @"getMemberExpiredWatchFaceIdStore:": @"xhb_getMemberExpiredWatchFaceIdStore",
+            @"transmitGetMemberExpiredWatchFaceIdStore": @"xhb_transmitGetMemberExpiredWatchFaceIdStore",
+            @"recycleHitopid": @"xhb_recycleHitopid",
+            @"setRecycleHitopid:": @"xhb_setRecycleHitopid:"
         };
         NSArray<NSString *> *noopClasses = @[@"HWWatchFaceInteractor", @"HWWatchFaceManager"];
         for (NSString *className in noopClasses) {
