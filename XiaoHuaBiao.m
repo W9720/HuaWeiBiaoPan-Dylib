@@ -415,6 +415,13 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 - (id)xhb_judgeIsVerifySignWith:(id)model
                     operateType:(NSInteger)operateType
                    verifyResult:(id)callback;
+- (BOOL)xhb_isSupportedMemberSign;
+- (void)xhb_recycleToPresetWatchFaceInfo;
+- (void)xhb_setDefaultWatchFaceWhenMembershipExpired;
+- (void)xhb_deleteMembershipFreeWatchFaceIfUserNotMember;
+- (void)xhb_deleteMembershipFreeIfUserNotMember;
+- (void)xhb_memberExpiredToTryoutWatchFaceInfo;
+- (void)xhb_memberExpiredToPayWatchFaceInfo;
 @end
 
 @implementation NSObject (XHBWatchFaceInstall)
@@ -440,6 +447,17 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
     return result;
 }
 
+- (BOOL)xhb_isSupportedMemberSign {
+    return YES;
+}
+
+- (void)xhb_recycleToPresetWatchFaceInfo {}
+- (void)xhb_setDefaultWatchFaceWhenMembershipExpired {}
+- (void)xhb_deleteMembershipFreeWatchFaceIfUserNotMember {}
+- (void)xhb_deleteMembershipFreeIfUserNotMember {}
+- (void)xhb_memberExpiredToTryoutWatchFaceInfo {}
+- (void)xhb_memberExpiredToPayWatchFaceInfo {}
+
 @end
 
 #pragma mark - Method Swizzling 入口 (+load)
@@ -452,6 +470,37 @@ static void XHBInstallVerifyHook(void) {
         SEL replacementSelector = @selector(xhb_judgeIsVerifySignWith:operateType:verifyResult:);
         if (!interactor || !class_getInstanceMethod(interactor, originalSelector)) return;
         XHBSwizzleInstanceMethod(interactor, originalSelector, replacementSelector);
+
+        // 会员签名支持性判断：真机返回 NO 时，App 启动会回滚会员表盘到默认表盘。
+        // 与 memberStatus=1 保持一致，恒返回 YES。
+        Class manager = NSClassFromString(@"HWWatchFaceManager");
+        SEL supportOrig = NSSelectorFromString(@"isSupportedMemberSign");
+        SEL supportSwiz = @selector(xhb_isSupportedMemberSign);
+        if (manager && class_getInstanceMethod(manager, supportOrig)) {
+            XHBSwizzleInstanceMethod(manager, supportOrig, supportSwiz);
+        }
+
+        // 回滚路径兜底：会员状态与签名支持已强制为“有效”，任何分支都不允许回收会员表盘。
+        NSDictionary<NSString *, NSString *> *noopMap = @{
+            @"recycleToPresetWatchFaceInfo": @"xhb_recycleToPresetWatchFaceInfo",
+            @"setDefaultWatchFaceWhenMembershipExpired": @"xhb_setDefaultWatchFaceWhenMembershipExpired",
+            @"deleteMembershipFreeWatchFaceIfUserNotMember": @"xhb_deleteMembershipFreeWatchFaceIfUserNotMember",
+            @"deleteMembershipFreeIfUserNotMember": @"xhb_deleteMembershipFreeIfUserNotMember",
+            @"memberExpiredToTryoutWatchFaceInfo": @"xhb_memberExpiredToTryoutWatchFaceInfo",
+            @"memberExpiredToPayWatchFaceInfo": @"xhb_memberExpiredToPayWatchFaceInfo"
+        };
+        NSArray<NSString *> *noopClasses = @[@"HWWatchFaceInteractor", @"HWWatchFaceManager"];
+        for (NSString *className in noopClasses) {
+            Class cls = NSClassFromString(className);
+            if (!cls) continue;
+            [noopMap enumerateKeysAndObjectsUsingBlock:^(NSString *origName, NSString *swizName, BOOL *stop) {
+                SEL origSel = NSSelectorFromString(origName);
+                SEL swizSel = NSSelectorFromString(swizName);
+                if (class_getInstanceMethod(cls, origSel)) {
+                    XHBSwizzleInstanceMethod(cls, origSel, swizSel);
+                }
+            }];
+        }
     });
 }
 
