@@ -429,9 +429,6 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 - (void)xhb_transmitGetMemberExpiredWatchFaceIdStore;
 - (id)xhb_recycleHitopid;
 - (void)xhb_setRecycleHitopid:(id)hitopId;
-- (BOOL)xhb_trialActive;
-- (void)xhb_trialSetActive:(id)active;
-- (void)xhb_notifyWatchExpireWithWatchname:(id)watchname;
 @end
 
 @implementation NSObject (XHBWatchFaceInstall)
@@ -526,13 +523,6 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 - (id)xhb_recycleHitopid { return nil; }
 - (void)xhb_setRecycleHitopid:(id)hitopId {}
 
-// 试用机制：active 恒返回 NO，setActive: 置空，让 App 永不把会员表盘判为“试用中”。
-- (BOOL)xhb_trialActive { return NO; }
-- (void)xhb_trialSetActive:(id)active {}
-
-// 试用过期通知：置空，不向手表下发“试用到期回滚默认表盘”通知。
-- (void)xhb_notifyWatchExpireWithWatchname:(id)watchname {}
-
 @end
 
 #pragma mark - Method Swizzling 入口 (+load)
@@ -575,29 +565,6 @@ static void XHBInstallVerifyHook(void) {
             @"setRecycleHitopid:": @"xhb_setRecycleHitopid:"
         };
 
-        // 试用链路 Hook：Trial.active / Trial.setActive: / WFTrialExpireNotification.notifyWatchExpireWithWatchname:
-        // 防止会员表盘被降级成试用安装，试用到期后回滚默认表盘。
-        Class trialCls = NSClassFromString(@"WatchFaceSDK.Trial");
-        if (trialCls) {
-            SEL activeOrig = NSSelectorFromString(@"active");
-            SEL activeSwiz = @selector(xhb_trialActive);
-            if (class_getInstanceMethod(trialCls, activeOrig)) {
-                XHBSwizzleInstanceMethod(trialCls, activeOrig, activeSwiz);
-            }
-            SEL setActiveOrig = NSSelectorFromString(@"setActive:");
-            SEL setActiveSwiz = @selector(xhb_trialSetActive:);
-            if (class_getInstanceMethod(trialCls, setActiveOrig)) {
-                XHBSwizzleInstanceMethod(trialCls, setActiveOrig, setActiveSwiz);
-            }
-        }
-        Class trialNotifyCls = NSClassFromString(@"WatchFaceSDK.WFTrialExpireNotification");
-        if (trialNotifyCls) {
-            SEL notifyOrig = NSSelectorFromString(@"notifyWatchExpireWithWatchname:");
-            SEL notifySwiz = @selector(xhb_notifyWatchExpireWithWatchname:);
-            if (class_getInstanceMethod(trialNotifyCls, notifyOrig)) {
-                XHBSwizzleInstanceMethod(trialNotifyCls, notifyOrig, notifySwiz);
-            }
-        }
         NSArray<NSString *> *noopClasses = @[@"HWWatchFaceInteractor", @"HWWatchFaceManager"];
         for (NSString *className in noopClasses) {
             Class cls = NSClassFromString(className);
