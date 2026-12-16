@@ -407,7 +407,36 @@ static NSString *XHBInjectScriptSource(void) {
     "})();";
 }
 
+#pragma mark - 安装签名校验（按表盘运行时解析，避免全局类Hook）
+
+@interface NSObject (XHBWatchFaceInstall)
+- (id)xhb_judgeIsVerifySignWith:(id)model
+                    operateType:(NSInteger)operateType
+                   verifyResult:(id)callback;
+@end
+
+@implementation NSObject (XHBWatchFaceInstall)
+
+- (id)xhb_judgeIsVerifySignWith:(id)model
+                    operateType:(NSInteger)operateType
+                   verifyResult:(id)callback {
+    return [self xhb_judgeIsVerifySignWith:model operateType:1 verifyResult:callback];
+}
+
+@end
+
 #pragma mark - Method Swizzling 入口 (+load)
+
+static void XHBInstallVerifyHook(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class interactor = NSClassFromString(@"HWWatchFaceInteractor");
+        SEL originalSelector = NSSelectorFromString(@"judgeIsVerifySignWith:operateType:verifyResult:");
+        SEL replacementSelector = @selector(xhb_judgeIsVerifySignWith:operateType:verifyResult:);
+        if (!interactor || !class_getInstanceMethod(interactor, originalSelector)) return;
+        XHBSwizzleInstanceMethod(interactor, originalSelector, replacementSelector);
+    });
+}
 
 static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel) {
     Method origMethod = class_getInstanceMethod(cls, origSel);
@@ -476,6 +505,7 @@ static void XHBPluginInit(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         [NSURLProtocol registerClass:[XHBURLProtocol class]];
+        XHBInstallVerifyHook();
         XHBSwizzleClassMethod([NSURLSessionConfiguration class],
                               @selector(defaultSessionConfiguration),
                               @selector(xhb_defaultSessionConfiguration));
