@@ -429,6 +429,12 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 - (id)xhb_judgeIsVerifySignWith:(id)model
                     operateType:(NSInteger)operateType
                    verifyResult:(id)callback {
+    // 只有“安装校验”才需要强制通过；查询安装状态等其他 operateType 必须透传原实现，
+    // 否则返回详情页时的“查询”会被误当成“安装”再执行一遍，表现为卡“安装中100%”。
+    if (operateType != 1) {
+        return [self xhb_judgeIsVerifySignWith:model operateType:operateType verifyResult:callback];
+    }
+
     id result = [self xhb_judgeIsVerifySignWith:model operateType:1 verifyResult:callback];
 
     // 补齐本地安装记录：下发成功后把 hitopId/version 写入已安装列表，
@@ -459,7 +465,11 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
                 [items addObject:entry];
             }
             info[@"watchFaceIdStore"] = [items componentsJoinedByString:@","];
+            // 把当前表盘也指向刚装上的表盘，避免“当前表盘”字段仍是旧值。
+            info[@"currentWatchFaceId"] = entry;
             [ud setObject:info forKey:@"getCurrentWatchFaceInfo"];
+            // 立即落盘，防止进程被杀时 NSUserDefaults 尚未同步而丢记录。
+            [ud synchronize];
         }
     } @catch (NSException *exception) {}
 
@@ -491,12 +501,15 @@ static void XHBInstallVerifyHook(void) {
         XHBSwizzleInstanceMethod(interactor, originalSelector, replacementSelector);
 
         // 会员签名支持性判断：真机返回 NO 时，App 启动会回滚会员表盘到默认表盘。
-        // 与 memberStatus=1 保持一致，恒返回 YES。
+        // 与 memberStatus=1 保持一致，恒返回 YES。Interactor 与 Manager 都覆盖，
+        // 防止任一类上存在同名方法却未被 Hook。
         Class manager = NSClassFromString(@"HWWatchFaceManager");
         SEL supportOrig = NSSelectorFromString(@"isSupportedMemberSign");
         SEL supportSwiz = @selector(xhb_isSupportedMemberSign);
-        if (manager && class_getInstanceMethod(manager, supportOrig)) {
-            XHBSwizzleInstanceMethod(manager, supportOrig, supportSwiz);
+        for (Class cls in @[ manager, interactor ]) {
+            if (cls && class_getInstanceMethod(cls, supportOrig)) {
+                XHBSwizzleInstanceMethod(cls, supportOrig, supportSwiz);
+            }
         }
 
         // 回滚路径兜底：会员状态与签名支持已强制为“有效”，任何分支都不允许回收会员表盘。
