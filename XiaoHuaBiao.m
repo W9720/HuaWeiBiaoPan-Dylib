@@ -431,6 +431,15 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 - (id)xhb_recycleHitopid;
 - (void)xhb_setRecycleHitopid:(id)hitopId;
 - (void)xhb_applyWatchFaceResourceToAsset:(id)asset version:(id)version width:(id)width height:(id)height isTrial:(BOOL)isTrial isNeedSign:(BOOL)isNeedSign;
+// 6 参数安装入口：试用标记藏在 model (isTrialWatchFace/isVipFree) 里，7 参入口强制无效
+- (void)xhb_applyWatchFaceResourceToAssetModel:(id)asset version:(id)version width:(id)width height:(id)height model:(id)model isNeedSign:(BOOL)isNeedSign;
+// 下载模型试用/会员标记：强制非试用 + 会员免费，覆盖安装链路与列表判定
+- (BOOL)xhb_isTrialWatchFace;
+- (void)xhb_setIsTrialWatchFace:(BOOL)trial;
+- (BOOL)xhb_isVipFree;
+- (void)xhb_setIsVipFree:(BOOL)vip;
+// 手表同步入口：强制 isTryOut=NO，重进列表不再显示"试用中"
+- (void)xhb_handleWatchFaceInfo:(id)watchFaceInfo isPreset:(BOOL)isPreset hitopId:(id)hitopId version:(id)version installedWatchFaceArray:(id)ia presetWatchFaceArray:(id)pa installedWatchFaceIds:(id)ids presetWatchFaceIds:(id)pids isSupportDelete:(BOOL)del isGooglePreset:(BOOL)gp isSupportDIY:(BOOL)diy isTryOut:(BOOL)isTryOut installedWatchFaceInfoMDic:(id)dic;
 - (BOOL)xhb_trialActive;
 - (void)xhb_trialSetActive:(id)active;
 - (void)xhb_notifyWatchExpireWithWatchname:(id)watchname;
@@ -554,15 +563,19 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
                 }
             }
             // 试用存储键：把该表盘从试用列表里剔除。
-            id trialStore = [ud objectForKey:@"trialStorage"];
-            if ([trialStore isKindOfClass:[NSDictionary class]]) {
-                NSMutableDictionary *ts = [trialStore mutableCopy];
-                [ts removeObjectForKey:hitopId];
-                [ud setObject:ts forKey:@"trialStorage"];
-            } else if ([trialStore isKindOfClass:[NSArray class]]) {
-                NSMutableArray *ts = [trialStore mutableCopy];
-                [ts removeObject:hitopId];
-                [ud setObject:ts forKey:@"trialStorage"];
+            // Frida 实测真实键名是 "trialstorage"（全小写 s），之前写成 trialStorage 打空了。
+            NSArray<NSString *> *trialKeys = @[@"trialstorage", @"trialStorage"];
+            for (NSString *tk in trialKeys) {
+                id trialStore = [ud objectForKey:tk];
+                if ([trialStore isKindOfClass:[NSDictionary class]]) {
+                    NSMutableDictionary *ts = [trialStore mutableCopy];
+                    [ts removeObjectForKey:hitopId];
+                    [ud setObject:ts forKey:tk];
+                } else if ([trialStore isKindOfClass:[NSArray class]]) {
+                    NSMutableArray *ts = [trialStore mutableCopy];
+                    [ts removeObject:hitopId];
+                    [ud setObject:ts forKey:tk];
+                }
             }
 
             [ud setObject:info forKey:@"getCurrentWatchFaceInfo"];
@@ -603,6 +616,29 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 // 避免 licenseResp 被误判为试用 license 而带试用倒计时。
 - (void)xhb_applyWatchFaceResourceToAsset:(id)asset version:(id)version width:(id)width height:(id)height isTrial:(BOOL)isTrial isNeedSign:(BOOL)isNeedSign {
     [self xhb_applyWatchFaceResourceToAsset:asset version:version width:width height:height isTrial:NO isNeedSign:isNeedSign];
+}
+
+// 6 参数安装入口（Frida 日志证实的真实安装链路）：
+// 试用标记不在参数里，而在 model 的 isTrialWatchFace / isVipFree 里。
+// 调原实现前把 model 的试用标记清零、会员免费标记置 YES，按正式会员下发。
+- (void)xhb_applyWatchFaceResourceToAssetModel:(id)asset version:(id)version width:(id)width height:(id)height model:(id)model isNeedSign:(BOOL)isNeedSign {
+    @try {
+        [model setValue:@NO forKey:@"isTrialWatchFace"];
+        [model setValue:@YES forKey:@"isVipFree"];
+    } @catch (NSException *exception) {}
+    [self xhb_applyWatchFaceResourceToAssetModel:asset version:version width:width height:height model:model isNeedSign:isNeedSign];
+}
+
+// HWWatchFaceDownloadModel 试用/会员标记：恒非试用 + 会员免费。
+// 覆盖安装链路与本地列表判定（列表里"试用中"标签读的就是这两个字段）。
+- (BOOL)xhb_isTrialWatchFace { return NO; }
+- (void)xhb_setIsTrialWatchFace:(BOOL)trial {}
+- (BOOL)xhb_isVipFree { return YES; }
+- (void)xhb_setIsVipFree:(BOOL)vip {}
+
+// 手表同步入口：强制 isTryOut=NO，重进本地表盘列表不再显示"试用中"。
+- (void)xhb_handleWatchFaceInfo:(id)watchFaceInfo isPreset:(BOOL)isPreset hitopId:(id)hitopId version:(id)version installedWatchFaceArray:(id)ia presetWatchFaceArray:(id)pa installedWatchFaceIds:(id)ids presetWatchFaceIds:(id)pids isSupportDelete:(BOOL)del isGooglePreset:(BOOL)gp isSupportDIY:(BOOL)diy isTryOut:(BOOL)isTryOut installedWatchFaceInfoMDic:(id)dic {
+    [self xhb_handleWatchFaceInfo:watchFaceInfo isPreset:isPreset hitopId:hitopId version:version installedWatchFaceArray:ia presetWatchFaceArray:pa installedWatchFaceIds:ids presetWatchFaceIds:pids isSupportDelete:del isGooglePreset:gp isSupportDIY:diy isTryOut:NO installedWatchFaceInfoMDic:dic];
 }
 
 // 试用机制：active 恒返回 NO，setActive: 置空，让 App 永不把会员表盘判为“试用中”。
@@ -714,13 +750,46 @@ static void XHBInstallVerifyHook(void) {
 
         // 安装入口强制非试用：bypass 安装一律按“正式会员”身份下发，
         // 避免 licenseResp 被误判为试用 license 而带试用倒计时。
-        // 注意：第二个入口 (…model:isNeedSign:) 只有 6 个参数，isTrial 不是参数；
-        // 该版本走的是 model 内的试用字段，交由下方 Trial.active/setActive: Hook 兜底。
+        // 两个入口都覆盖：
+        //   7 参入口 isTrial 是参数 -> 直接强改 NO；
+        //   6 参入口 (Frida 日志证实的真实安装链路) isTrial 在 model 里 -> 清 model 标记。
         if (interactor) {
             SEL applyOrig = NSSelectorFromString(@"applyWatchFaceResourceToAsset:version:width:height:isTrial:isNeedSign:");
             SEL applySwiz = @selector(xhb_applyWatchFaceResourceToAsset:version:width:height:isTrial:isNeedSign:);
             if (class_getInstanceMethod(interactor, applyOrig)) {
                 XHBSwizzleInstanceMethod(interactor, applyOrig, applySwiz);
+            }
+            SEL applyModelOrig = NSSelectorFromString(@"applyWatchFaceResourceToAsset:version:width:height:model:isNeedSign:");
+            SEL applyModelSwiz = @selector(xhb_applyWatchFaceResourceToAssetModel:version:width:height:model:isNeedSign:);
+            if (class_getInstanceMethod(interactor, applyModelOrig)) {
+                XHBSwizzleInstanceMethod(interactor, applyModelOrig, applyModelSwiz);
+            }
+        }
+
+        // HWWatchFaceDownloadModel 试用/会员标记：列表"试用中"标签与安装链路都读它。
+        Class downloadModelCls = NSClassFromString(@"HWWatchFaceDownloadModel");
+        if (downloadModelCls) {
+            NSDictionary<NSString *, NSString *> *modelMap = @{
+                @"isTrialWatchFace": @"xhb_isTrialWatchFace",
+                @"setIsTrialWatchFace:": @"xhb_setIsTrialWatchFace:",
+                @"isVipFree": @"xhb_isVipFree",
+                @"setIsVipFree:": @"xhb_setIsVipFree:"
+            };
+            [modelMap enumerateKeysAndObjectsUsingBlock:^(NSString *origName, NSString *swizName, BOOL *stop) {
+                SEL origSel = NSSelectorFromString(origName);
+                SEL swizSel = NSSelectorFromString(swizName);
+                if (class_getInstanceMethod(downloadModelCls, origSel)) {
+                    XHBSwizzleInstanceMethod(downloadModelCls, origSel, swizSel);
+                }
+            }];
+        }
+
+        // 手表同步入口强制 isTryOut=NO：重进本地表盘列表不再显示"试用中"。
+        if (interactor) {
+            SEL handleOrig = NSSelectorFromString(@"handleWatchFaceInfo:isPreset:hitopId:version:installedWatchFaceArray:presetWatchFaceArray:installedWatchFaceIds:presetWatchFaceIds:isSupportDelete:isGooglePreset:isSupportDIY:isTryOut:installedWatchFaceInfoMDic:");
+            SEL handleSwiz = @selector(xhb_handleWatchFaceInfo:isPreset:hitopId:version:installedWatchFaceArray:presetWatchFaceArray:installedWatchFaceIds:presetWatchFaceIds:isSupportDelete:isGooglePreset:isSupportDIY:isTryOut:installedWatchFaceInfoMDic:);
+            if (class_getInstanceMethod(interactor, handleOrig)) {
+                XHBSwizzleInstanceMethod(interactor, handleOrig, handleSwiz);
             }
         }
 
