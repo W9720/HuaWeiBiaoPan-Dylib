@@ -410,6 +410,7 @@ static NSString *XHBInjectScriptSource(void) {
 #pragma mark - 安装签名校验（按表盘运行时解析，避免全局类Hook）
 
 static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
+static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 
 @interface NSObject (XHBWatchFaceInstall)
 - (id)xhb_judgeIsVerifySignWith:(id)model
@@ -433,6 +434,24 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 - (BOOL)xhb_trialActive;
 - (void)xhb_trialSetActive:(id)active;
 - (void)xhb_notifyWatchExpireWithWatchname:(id)watchname;
+
+// WFTrialStorage 类方法 Hook（试用标记落盘的真实执行者）
++ (void)xhb_wftrialStorageSetActiveWithHitopid:(id)hitopid;
++ (void)xhb_wftrialStorageSaveWatchThemeWithHitopid:(id)hitopid trial:(BOOL)trial title:(id)title;
++ (BOOL)xhb_wftrialStorageTrialInProgress;
++ (void)xhb_wftrialStorageSetTrialInProgress:(BOOL)inProgress;
++ (BOOL)xhb_wftrialStorageStillTrialInProgress;
++ (void)xhb_wftrialStorageRemoveExpiredWithForce:(BOOL)force;
++ (void)xhb_wftrialStorageRemoveFromCacheWithId:(id)hitopid;
++ (void)xhb_wftrialStoragePreRemove;
++ (void)xhb_wftrialStorageRemovePendingNotifications;
+
+// WFTrialThemesInstallObserver 类方法 Hook（安装/下载结果以试用身份落库）
++ (void)xhb_observerTransmitInstallWatchFaceResultWithHitopid:(id)hitopid version:(id)version state:(id)state;
++ (void)xhb_observerTransmitDownloadWatchFaceResultWithHitopid:(id)hitopid version:(id)version state:(id)state;
++ (void)xhb_observerSaveWatchThemeWithHitopid:(id)hitopid trial:(BOOL)trial title:(id)title;
++ (void)xhb_observerRemoveExpiredWithForce:(BOOL)force;
++ (void)xhb_observerRemoveFromCacheWithId:(id)hitopid;
 @end
 
 @implementation NSObject (XHBWatchFaceInstall)
@@ -569,6 +588,26 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 // 试用过期通知：置空，不向手表下发“试用到期回滚默认表盘”通知。
 - (void)xhb_notifyWatchExpireWithWatchname:(id)watchname {}
 
+// WFTrialStorage 类方法 Hook：试用标记/到期清理的真实执行者。
+// 实测类型编码：setActiveWithHitopid: v24@0:8@16；saveWatchThemeWithHitopid:trial:title: v40@0:8@16@24@32；
+// removeExpiredWithForce: v20@0:8B16；trialInProgress/setTrialInProgress:/stillTrialInProgress 均为 BOOL。
++ (void)xhb_wftrialStorageSetActiveWithHitopid:(id)hitopid {}
++ (void)xhb_wftrialStorageSaveWatchThemeWithHitopid:(id)hitopid trial:(BOOL)trial title:(id)title {}
++ (BOOL)xhb_wftrialStorageTrialInProgress { return NO; }
++ (void)xhb_wftrialStorageSetTrialInProgress:(BOOL)inProgress {}
++ (BOOL)xhb_wftrialStorageStillTrialInProgress { return NO; }
++ (void)xhb_wftrialStorageRemoveExpiredWithForce:(BOOL)force {}
++ (void)xhb_wftrialStorageRemoveFromCacheWithId:(id)hitopid {}
++ (void)xhb_wftrialStoragePreRemove {}
++ (void)xhb_wftrialStorageRemovePendingNotifications {}
+
+// WFTrialThemesInstallObserver 类方法 Hook：安装/下载结果不再以“试用”身份落库。
++ (void)xhb_observerTransmitInstallWatchFaceResultWithHitopid:(id)hitopid version:(id)version state:(id)state {}
++ (void)xhb_observerTransmitDownloadWatchFaceResultWithHitopid:(id)hitopid version:(id)version state:(id)state {}
++ (void)xhb_observerSaveWatchThemeWithHitopid:(id)hitopid trial:(BOOL)trial title:(id)title {}
++ (void)xhb_observerRemoveExpiredWithForce:(BOOL)force {}
++ (void)xhb_observerRemoveFromCacheWithId:(id)hitopid {}
+
 @end
 
 #pragma mark - Method Swizzling 入口 (+load)
@@ -658,6 +697,48 @@ static void XHBInstallVerifyHook(void) {
             if (class_getInstanceMethod(trialNotifyCls, notifyOrig)) {
                 XHBSwizzleInstanceMethod(trialNotifyCls, notifyOrig, notifySwiz);
             }
+        }
+
+        // WFTrialStorage 类方法 Hook：试用标记/到期清理的真实执行者（Frida 实测均为类方法）。
+        Class trialStorageCls = NSClassFromString(@"WatchFaceSDK.WFTrialStorage");
+        if (trialStorageCls) {
+            NSDictionary<NSString *, NSString *> *storageMap = @{
+                @"setActiveWithHitopid:": @"xhb_wftrialStorageSetActiveWithHitopid:",
+                @"saveWatchThemeWithHitopid:trial:title:": @"xhb_wftrialStorageSaveWatchThemeWithHitopid:trial:title:",
+                @"trialInProgress": @"xhb_wftrialStorageTrialInProgress",
+                @"setTrialInProgress:": @"xhb_wftrialStorageSetTrialInProgress:",
+                @"stillTrialInProgress": @"xhb_wftrialStorageStillTrialInProgress",
+                @"removeExpiredWithForce:": @"xhb_wftrialStorageRemoveExpiredWithForce:",
+                @"removefromCacheWithId:": @"xhb_wftrialStorageRemoveFromCacheWithId:",
+                @"preRemove": @"xhb_wftrialStoragePreRemove",
+                @"removePendingNotifications": @"xhb_wftrialStorageRemovePendingNotifications"
+            };
+            [storageMap enumerateKeysAndObjectsUsingBlock:^(NSString *origName, NSString *swizName, BOOL *stop) {
+                SEL origSel = NSSelectorFromString(origName);
+                SEL swizSel = NSSelectorFromString(swizName);
+                if (class_getClassMethod(trialStorageCls, origSel)) {
+                    XHBSwizzleClassMethod(trialStorageCls, origSel, swizSel);
+                }
+            }];
+        }
+
+        // WFTrialThemesInstallObserver 类方法 Hook：安装/下载结果不再以“试用”身份落库。
+        Class trialObserverCls = NSClassFromString(@"WatchFaceSDK.WFTrialThemesInstallObserver");
+        if (trialObserverCls) {
+            NSDictionary<NSString *, NSString *> *observerMap = @{
+                @"transmitInstallWatchFaceResultWithHitopid:version:state:": @"xhb_observerTransmitInstallWatchFaceResultWithHitopid:version:state:",
+                @"transmitDownloadWatchFaceResultWithHitopid:version:state:": @"xhb_observerTransmitDownloadWatchFaceResultWithHitopid:version:state:",
+                @"saveWatchThemeWithHitopid:trial:title:": @"xhb_observerSaveWatchThemeWithHitopid:trial:title:",
+                @"removeExpiredWithForce:": @"xhb_observerRemoveExpiredWithForce:",
+                @"removefromCacheWithId:": @"xhb_observerRemoveFromCacheWithId:"
+            };
+            [observerMap enumerateKeysAndObjectsUsingBlock:^(NSString *origName, NSString *swizName, BOOL *stop) {
+                SEL origSel = NSSelectorFromString(origName);
+                SEL swizSel = NSSelectorFromString(swizName);
+                if (class_getClassMethod(trialObserverCls, origSel)) {
+                    XHBSwizzleClassMethod(trialObserverCls, origSel, swizSel);
+                }
+            }];
         }
     });
 }
