@@ -429,6 +429,10 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 - (void)xhb_transmitGetMemberExpiredWatchFaceIdStore;
 - (id)xhb_recycleHitopid;
 - (void)xhb_setRecycleHitopid:(id)hitopId;
+- (void)xhb_applyWatchFaceResourceToAsset:(id)asset version:(id)version width:(id)width height:(id)height isTrial:(BOOL)isTrial isNeedSign:(BOOL)isNeedSign;
+- (BOOL)xhb_trialActive;
+- (void)xhb_trialSetActive:(id)active;
+- (void)xhb_notifyWatchExpireWithWatchname:(id)watchname;
 @end
 
 @implementation NSObject (XHBWatchFaceInstall)
@@ -492,6 +496,32 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
             }
             info[@"purchasedInfo"] = purchasedItems;
 
+            // 清掉试用标记：把 hitopId 相关试用字段从 info 与全局 defaults 中移除，
+            // 避免本地列表把它显示成“试用中”，试用倒计时到期后触发回滚。
+            for (NSString *key in [info allKeys]) {
+                NSString *lower = [key lowercaseString];
+                if ([lower containsString:@"trial"] || [lower containsString:@"tryout"]) {
+                    [info removeObjectForKey:key];
+                }
+            }
+            for (NSString *key in [ud dictionaryRepresentation].allKeys) {
+                NSString *lower = [key lowercaseString];
+                if ([lower containsString:@"trial"] && [lower containsString:hitopId]) {
+                    [ud removeObjectForKey:key];
+                }
+            }
+            // 试用存储键：把该表盘从试用列表里剔除。
+            id trialStore = [ud objectForKey:@"trialStorage"];
+            if ([trialStore isKindOfClass:[NSDictionary class]]) {
+                NSMutableDictionary *ts = [trialStore mutableCopy];
+                [ts removeObjectForKey:hitopId];
+                [ud setObject:ts forKey:@"trialStorage"];
+            } else if ([trialStore isKindOfClass:[NSArray class]]) {
+                NSMutableArray *ts = [trialStore mutableCopy];
+                [ts removeObject:hitopId];
+                [ud setObject:ts forKey:@"trialStorage"];
+            }
+
             [ud setObject:info forKey:@"getCurrentWatchFaceInfo"];
             // 立即落盘，防止进程被杀时 NSUserDefaults 尚未同步而丢记录。
             [ud synchronize];
@@ -525,6 +555,19 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 // 回收 ID 存储：回收 ID 恒为空，回收动作无目标。
 - (id)xhb_recycleHitopid { return nil; }
 - (void)xhb_setRecycleHitopid:(id)hitopId {}
+
+// 安装入口强制非试用：bypass 安装一律按“正式会员”身份下发，
+// 避免 licenseResp 被误判为试用 license 而带试用倒计时。
+- (void)xhb_applyWatchFaceResourceToAsset:(id)asset version:(id)version width:(id)width height:(id)height isTrial:(BOOL)isTrial isNeedSign:(BOOL)isNeedSign {
+    [self xhb_applyWatchFaceResourceToAsset:asset version:version width:width height:height isTrial:NO isNeedSign:isNeedSign];
+}
+
+// 试用机制：active 恒返回 NO，setActive: 置空，让 App 永不把会员表盘判为“试用中”。
+- (BOOL)xhb_trialActive { return NO; }
+- (void)xhb_trialSetActive:(id)active {}
+
+// 试用过期通知：置空，不向手表下发“试用到期回滚默认表盘”通知。
+- (void)xhb_notifyWatchExpireWithWatchname:(id)watchname {}
 
 @end
 
@@ -579,6 +622,42 @@ static void XHBInstallVerifyHook(void) {
                     XHBSwizzleInstanceMethod(cls, origSel, swizSel);
                 }
             }];
+        }
+
+        // 安装入口强制非试用：bypass 安装一律按“正式会员”身份下发，
+        // 避免 licenseResp 被误判为试用 license 而带试用倒计时。
+        // 注意：第二个入口 (…model:isNeedSign:) 只有 6 个参数，isTrial 不是参数；
+        // 该版本走的是 model 内的试用字段，交由下方 Trial.active/setActive: Hook 兜底。
+        if (interactor) {
+            SEL applyOrig = NSSelectorFromString(@"applyWatchFaceResourceToAsset:version:width:height:isTrial:isNeedSign:");
+            SEL applySwiz = @selector(xhb_applyWatchFaceResourceToAsset:version:width:height:isTrial:isNeedSign:);
+            if (class_getInstanceMethod(interactor, applyOrig)) {
+                XHBSwizzleInstanceMethod(interactor, applyOrig, applySwiz);
+            }
+        }
+
+        // 试用链路 Hook：Trial.active / Trial.setActive: / WFTrialExpireNotification.notifyWatchExpireWithWatchname:
+        // 防止会员表盘被降级成试用安装，试用到期后回滚默认表盘。
+        Class trialCls = NSClassFromString(@"WatchFaceSDK.Trial");
+        if (trialCls) {
+            SEL activeOrig = NSSelectorFromString(@"active");
+            SEL activeSwiz = @selector(xhb_trialActive);
+            if (class_getInstanceMethod(trialCls, activeOrig)) {
+                XHBSwizzleInstanceMethod(trialCls, activeOrig, activeSwiz);
+            }
+            SEL setActiveOrig = NSSelectorFromString(@"setActive:");
+            SEL setActiveSwiz = @selector(xhb_trialSetActive:);
+            if (class_getInstanceMethod(trialCls, setActiveOrig)) {
+                XHBSwizzleInstanceMethod(trialCls, setActiveOrig, setActiveSwiz);
+            }
+        }
+        Class trialNotifyCls = NSClassFromString(@"WatchFaceSDK.WFTrialExpireNotification");
+        if (trialNotifyCls) {
+            SEL notifyOrig = NSSelectorFromString(@"notifyWatchExpireWithWatchname:");
+            SEL notifySwiz = @selector(xhb_notifyWatchExpireWithWatchname:);
+            if (class_getInstanceMethod(trialNotifyCls, notifyOrig)) {
+                XHBSwizzleInstanceMethod(trialNotifyCls, notifyOrig, notifySwiz);
+            }
         }
     });
 }
