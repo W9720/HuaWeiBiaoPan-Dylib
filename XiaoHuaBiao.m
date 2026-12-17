@@ -452,6 +452,30 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 + (void)xhb_observerSaveWatchThemeWithHitopid:(id)hitopid trial:(BOOL)trial title:(id)title;
 + (void)xhb_observerRemoveExpiredWithForce:(BOOL)force;
 + (void)xhb_observerRemoveFromCacheWithId:(id)hitopid;
+
+// HWWatchFaceInteractor 试用状态方法 Hook（Frida 实测全部存在，类型编码已对齐）。
+// 策略：setter 置空 / getter 返回 nil / BOOL 判断返回 NO / 计时与通知入口置空。
+- (void)xhb_getTrialRemainTime:(id)arg;
+- (void)xhb_setWatchFaceTrialInfo:(BOOL)isTrial hitopId:(id)hitopId version:(id)version width:(int)width heich:(int)heich;
+- (void)xhb_setTrialDic:(id)dic;
+- (id)xhb_trialDic;
+- (void)xhb_removeTrialNotify;
+- (BOOL)xhb_tryoutWatchFaceIsInExpiredList:(id)arg;
+- (void)xhb_setTrialEndHitopId:(id)hitopId;
+- (id)xhb_trialEndHitopId;
+- (void)xhb_setTrialEndTime:(id)time;
+- (id)xhb_trialEndTime;
+- (void)xhb_setTrialTimer:(id)timer;
+- (id)xhb_trialTimer;
+- (void)xhb_setTrialHitopIdToDetail:(id)detail;
+- (id)xhb_trialHitopIdToDetail;
+- (void)xhb_setTempTrialDic:(id)dic;
+- (id)xhb_tempTrialDic;
+- (id)xhb_bluetoothTrialInfoDic;
+- (void)xhb_setBluetoothTrialInfoDic:(id)dic;
+- (void)xhb_watchfaceTrialToBuy:(id)arg;
+- (BOOL)xhb_tryoutWatchFaceIsInMemberExpiredWatchFaces:(id)arg;
+- (void)xhb_startTrialTime;
 @end
 
 @implementation NSObject (XHBWatchFaceInstall)
@@ -608,6 +632,31 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 + (void)xhb_observerRemoveExpiredWithForce:(BOOL)force {}
 + (void)xhb_observerRemoveFromCacheWithId:(id)hitopid {}
 
+// ===== HWWatchFaceInteractor 试用状态方法（Frida 实测类型编码对齐）=====
+// 策略：setter 置空（计时起点/计时器/试用标记都不产生）、
+//       getter 返回 nil、BOOL 判断返回 NO、通知与计时入口置空。
+- (void)xhb_getTrialRemainTime:(id)arg {}
+- (void)xhb_setWatchFaceTrialInfo:(BOOL)isTrial hitopId:(id)hitopId version:(id)version width:(int)width heich:(int)heich {}
+- (void)xhb_setTrialDic:(id)dic {}
+- (id)xhb_trialDic { return nil; }
+- (void)xhb_removeTrialNotify {}
+- (BOOL)xhb_tryoutWatchFaceIsInExpiredList:(id)arg { return NO; }
+- (void)xhb_setTrialEndHitopId:(id)hitopId {}
+- (id)xhb_trialEndHitopId { return nil; }
+- (void)xhb_setTrialEndTime:(id)time {}
+- (id)xhb_trialEndTime { return nil; }
+- (void)xhb_setTrialTimer:(id)timer {}
+- (id)xhb_trialTimer { return nil; }
+- (void)xhb_setTrialHitopIdToDetail:(id)detail {}
+- (id)xhb_trialHitopIdToDetail { return nil; }
+- (void)xhb_setTempTrialDic:(id)dic {}
+- (id)xhb_tempTrialDic { return nil; }
+- (id)xhb_bluetoothTrialInfoDic { return nil; }
+- (void)xhb_setBluetoothTrialInfoDic:(id)dic {}
+- (void)xhb_watchfaceTrialToBuy:(id)arg {}
+- (BOOL)xhb_tryoutWatchFaceIsInMemberExpiredWatchFaces:(id)arg { return NO; }
+- (void)xhb_startTrialTime {}
+
 @end
 
 #pragma mark - Method Swizzling 入口 (+load)
@@ -737,6 +786,42 @@ static void XHBInstallVerifyHook(void) {
                 SEL swizSel = NSSelectorFromString(swizName);
                 if (class_getClassMethod(trialObserverCls, origSel)) {
                     XHBSwizzleClassMethod(trialObserverCls, origSel, swizSel);
+                }
+            }];
+        }
+
+        // HWWatchFaceInteractor 试用状态方法 Hook（Frida 实测类型编码已对齐）。
+        // setter 置空（计时起点/计时器/试用标记不产生）、getter 返回 nil、
+        // BOOL 判断返回 NO、通知与计时入口置空 —— 多层阻断试用回滚。
+        if (interactor) {
+            NSDictionary<NSString *, NSString *> *trialMap = @{
+                @"getTrialRemainTime:": @"xhb_getTrialRemainTime:",
+                @"setWatchFaceTrialInfo:hitopId:version:width:heich:": @"xhb_setWatchFaceTrialInfo:hitopId:version:width:heich:",
+                @"setTrialDic:": @"xhb_setTrialDic:",
+                @"trialDic": @"xhb_trialDic",
+                @"removeTrialNotify": @"xhb_removeTrialNotify",
+                @"tryoutWatchFaceIsInExpiredList:": @"xhb_tryoutWatchFaceIsInExpiredList:",
+                @"setTrialEndHitopId:": @"xhb_setTrialEndHitopId:",
+                @"trialEndHitopId": @"xhb_trialEndHitopId",
+                @"setTrialEndTime:": @"xhb_setTrialEndTime:",
+                @"trialEndTime": @"xhb_trialEndTime",
+                @"setTrialTimer:": @"xhb_setTrialTimer:",
+                @"trialTimer": @"xhb_trialTimer",
+                @"setTrialHitopIdToDetail:": @"xhb_setTrialHitopIdToDetail:",
+                @"trialHitopIdToDetail": @"xhb_trialHitopIdToDetail",
+                @"setTempTrialDic:": @"xhb_setTempTrialDic:",
+                @"tempTrialDic": @"xhb_tempTrialDic",
+                @"bluetoothTrialInfoDic": @"xhb_bluetoothTrialInfoDic",
+                @"setBluetoothTrialInfoDic:": @"xhb_setBluetoothTrialInfoDic:",
+                @"watchfaceTrialToBuy:": @"xhb_watchfaceTrialToBuy:",
+                @"tryoutWatchFaceIsInMemberExpiredWatchFaces:": @"xhb_tryoutWatchFaceIsInMemberExpiredWatchFaces:",
+                @"startTrialTime": @"xhb_startTrialTime"
+            };
+            [trialMap enumerateKeysAndObjectsUsingBlock:^(NSString *origName, NSString *swizName, BOOL *stop) {
+                SEL origSel = NSSelectorFromString(origName);
+                SEL swizSel = NSSelectorFromString(swizName);
+                if (class_getInstanceMethod(interactor, origSel)) {
+                    XHBSwizzleInstanceMethod(interactor, origSel, swizSel);
                 }
             }];
         }
