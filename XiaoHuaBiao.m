@@ -15,6 +15,7 @@
 static NSString *const kXHBTargetHost = @"api-drcn.theme.dbankcloud.cn";
 static NSString *const kXHBBypassHeader = @"X-XHB-Bypass";
 static NSString *const kXHBMetaDefaultsKey = @"com.xhb.watchface.meta.v1";
+static NSString *const kXHBProtectedWatchFacesKey = @"com.xhb.watchface.protected.v1";
 
 #pragma mark - 线程安全的元数据缓存 (hitopId -> {url, productId, version})
 
@@ -407,6 +408,60 @@ static NSString *XHBInjectScriptSource(void) {
     "})();";
 }
 
+#pragma mark - 持久化保护列表 (watchFaceIdStore 重建补写)
+
+// 追加一个 "hitopId_version" 到持久化保护键。
+// 安装成功后调用，作为 buildAndSaveWatchFaceInfoDic 重建后补写的依据，
+// 这样以后安装任何会员表盘都会被自动保护，无需硬编码 hitopId。
+static void XHBProtectWatchFaceEntry(NSString *entry) {
+    if (![entry isKindOfClass:[NSString class]] || entry.length == 0) return;
+    @try {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        NSArray *saved = [ud arrayForKey:kXHBProtectedWatchFacesKey];
+        NSMutableArray<NSString *> *items = saved ? [saved mutableCopy] : [NSMutableArray array];
+        if (![items containsObject:entry]) {
+            [items addObject:entry];
+        }
+        [ud setObject:items forKey:kXHBProtectedWatchFacesKey];
+        [ud synchronize];
+    } @catch (NSException *exception) {}
+}
+
+// 把保护列表里的表盘全部补写回 getCurrentWatchFaceInfo.watchFaceIdStore 并落盘。
+// 覆盖源头是 buildAndSaveWatchFaceInfoDic：手表蓝牙回传列表后全量重建 store，
+// 刚装的会员表盘会被覆盖丢，导致 H5 的 installedDials 里没有它而被标"试用中/消失"。
+// 本函数在重建结束后调用，把被覆盖丢的保护表盘补回。
+static void XHBRestoreProtectedWatchFaces(void) {
+    @try {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        NSArray *saved = [ud arrayForKey:kXHBProtectedWatchFacesKey];
+        if (![saved isKindOfClass:[NSArray class]] || saved.count == 0) return;
+
+        NSMutableDictionary *info = [[ud objectForKey:@"getCurrentWatchFaceInfo"] mutableCopy];
+        if (!info) info = [NSMutableDictionary dictionary];
+
+        NSString *store = [info objectForKey:@"watchFaceIdStore"];
+        if (![store isKindOfClass:[NSString class]]) store = @"";
+
+        NSMutableArray<NSString *> *items = [[store componentsSeparatedByString:@","] mutableCopy];
+        [items removeObject:@""];
+
+        BOOL changed = NO;
+        for (NSString *entry in saved) {
+            if ([entry isKindOfClass:[NSString class]] && entry.length > 0 && ![items containsObject:entry]) {
+                [items addObject:entry];
+                changed = YES;
+            }
+        }
+
+        if (changed) {
+            info[@"watchFaceIdStore"] = [items componentsJoinedByString:@","];
+            [ud setObject:info forKey:@"getCurrentWatchFaceInfo"];
+            [ud synchronize];
+        }
+    } @catch (NSException *exception) {}
+}
+
 #pragma mark - 安装签名校验（按表盘运行时解析，避免全局类Hook）
 
 static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
@@ -485,6 +540,9 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 - (void)xhb_watchfaceTrialToBuy:(id)arg;
 - (BOOL)xhb_tryoutWatchFaceIsInMemberExpiredWatchFaces:(id)arg;
 - (void)xhb_startTrialTime;
+// 已安装列表重建入口：原实现全量重建 watchFaceIdStore 时会把补写的会员表盘覆盖丢，
+// 跑完后把持久化保护列表里的表盘全部补写回去。
+- (id)xhb_buildAndSaveWatchFaceInfoDic;
 @end
 
 @implementation NSObject (XHBWatchFaceInstall)
@@ -581,9 +639,22 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
             [ud setObject:info forKey:@"getCurrentWatchFaceInfo"];
             // 立即落盘，防止进程被杀时 NSUserDefaults 尚未同步而丢记录。
             [ud synchronize];
+
+            // 加入持久化保护列表：以后 buildAndSaveWatchFaceInfoDic 全量重建
+            // watchFaceIdStore 时，会自动把这里登记的会员表盘补写回去，
+            // 避免"安装成功 → 杀进程 → 试用中 → 表盘被清理/消失"。
+            XHBProtectWatchFaceEntry(entry);
         }
     } @catch (NSException *exception) {}
 
+    return result;
+}
+
+// 已安装列表重建入口：跑完原实现后，把被覆盖丢的保护表盘全部补写回
+// watchFaceIdStore 并落盘。原方法签名无参、返回 id (Frida 实测 @16@0:8)。
+- (id)xhb_buildAndSaveWatchFaceInfoDic {
+    id result = [self xhb_buildAndSaveWatchFaceInfoDic];
+    XHBRestoreProtectedWatchFaces();
     return result;
 }
 
@@ -705,6 +776,14 @@ static void XHBInstallVerifyHook(void) {
         SEL replacementSelector = @selector(xhb_judgeIsVerifySignWith:operateType:verifyResult:);
         if (!interactor || !class_getInstanceMethod(interactor, originalSelector)) return;
         XHBSwizzleInstanceMethod(interactor, originalSelector, replacementSelector);
+
+        // 已安装列表重建 Hook：手表蓝牙回传/资产同步会全量重建 watchFaceIdStore，
+        // 把补写的会员表盘覆盖丢。重建结束后把保护列表补写回去。
+        SEL buildOrig = NSSelectorFromString(@"buildAndSaveWatchFaceInfoDic");
+        SEL buildSwiz = @selector(xhb_buildAndSaveWatchFaceInfoDic);
+        if (class_getInstanceMethod(interactor, buildOrig)) {
+            XHBSwizzleInstanceMethod(interactor, buildOrig, buildSwiz);
+        }
 
         // 会员签名支持性判断：真机返回 NO 时，App 启动会回滚会员表盘到默认表盘。
         // 与 memberStatus=1 保持一致，恒返回 YES。Interactor 与 Manager 都覆盖，
