@@ -436,13 +436,14 @@ static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 - (id)xhb_judgeIsVerifySignWith:(id)model
                     operateType:(NSInteger)operateType
                    verifyResult:(id)callback {
-    // 只有“安装校验”才需要强制通过；查询安装状态等其他 operateType 必须透传原实现，
+    // 实测安装链路传入 operateType == 0（0=安装校验，1/2 等为查询/回滚）。
+    // 只对“安装”强制通过；查询等其他 operateType 必须透传原实现，
     // 否则返回详情页时的“查询”会被误当成“安装”再执行一遍，表现为卡“安装中100%”。
-    if (operateType != 1) {
+    if (operateType != 0) {
         return [self xhb_judgeIsVerifySignWith:model operateType:operateType verifyResult:callback];
     }
 
-    id result = [self xhb_judgeIsVerifySignWith:model operateType:1 verifyResult:callback];
+    id result = [self xhb_judgeIsVerifySignWith:model operateType:0 verifyResult:callback];
 
     // 补齐本地安装记录：下发成功后把 hitopId/version 写入已安装列表，
     // 避免返回详情页时因查不到安装记录而显示“未安装/安装中100%”。
