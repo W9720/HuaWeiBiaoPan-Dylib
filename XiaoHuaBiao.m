@@ -654,7 +654,40 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 // watchFaceIdStore 并落盘。原方法签名无参、返回 id (Frida 实测 @16@0:8)。
 - (id)xhb_buildAndSaveWatchFaceInfoDic {
     id result = [self xhb_buildAndSaveWatchFaceInfoDic];
+
+    // 磁盘补写：重建会全量覆盖 getCurrentWatchFaceInfo.watchFaceIdStore，
+    // 先把保护表盘补回磁盘，防止杀进程后记录丢失。
     XHBRestoreProtectedWatchFaces();
+
+    // 关键修复：H5 本地列表拿到的不是磁盘，而是本方法返回的内存字典。
+    // 原实现返回的字典里 watchFaceIdStore 仍是过滤前的 15 项（缺保护表盘），
+    // 直接把保护表盘补进返回字典，让 H5 收到完整列表，不再落到"试用中"兜底。
+    @try {
+        if ([result isKindOfClass:[NSDictionary class]]) {
+            NSMutableDictionary *dict = [result mutableCopy];
+            NSString *store = dict[@"watchFaceIdStore"];
+            if (![store isKindOfClass:[NSString class]]) store = @"";
+
+            NSMutableArray<NSString *> *items = [[store componentsSeparatedByString:@","] mutableCopy];
+            [items removeObject:@""];
+
+            NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kXHBProtectedWatchFacesKey];
+            if ([saved isKindOfClass:[NSArray class]] && saved.count > 0) {
+                BOOL changed = NO;
+                for (NSString *entry in saved) {
+                    if ([entry isKindOfClass:[NSString class]] && entry.length > 0 && ![items containsObject:entry]) {
+                        [items addObject:entry];
+                        changed = YES;
+                    }
+                }
+                if (changed) {
+                    dict[@"watchFaceIdStore"] = [items componentsJoinedByString:@","];
+                    result = dict;
+                }
+            }
+        }
+    } @catch (NSException *exception) {}
+
     return result;
 }
 
