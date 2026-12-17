@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 static NSString *const kXHBTargetHost = @"api-drcn.theme.dbankcloud.cn";
 static NSString *const kXHBBypassHeader = @"X-XHB-Bypass";
@@ -543,6 +544,12 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 // 已安装列表重建入口：原实现全量重建 watchFaceIdStore 时会把补写的会员表盘覆盖丢，
 // 跑完后把持久化保护列表里的表盘全部补写回去。
 - (id)xhb_buildAndSaveWatchFaceInfoDic;
+
+// 设为当前表盘入口：原实现内部 status=6（试用）分支会调 cancelTryOutWatchFace 而不下发，
+// hook 后先跑原实现，再对保护列表里的会员表盘手动补调 transmitIOSSetDefault 强制下发。
+- (void)xhb_setDefaultWatchFace:(id)params;
+// 取消试用入口：直接吞掉，即使走到 cancel 分支也不真正取消/回滚。
+- (void)xhb_cancelTryOutWatchFace:(id)params;
 @end
 
 @implementation NSObject (XHBWatchFaceInstall)
@@ -691,6 +698,56 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
     return result;
 }
 
+// 设为当前表盘入口。原实现内部对试用状态（operate:6）会调 cancelTryOutWatchFace 而不下发，
+// 导致点“设为当前表盘”无任何效果。先跑原实现保持正常分支行为，再对保护列表里的
+// 会员表盘手动补调 transmitIOSSetDefault:hitopId:version: 强制下发，绕过试用判定。
+- (void)xhb_setDefaultWatchFace:(id)params {
+    [self xhb_setDefaultWatchFace:params];
+
+    @try {
+        if (![params isKindOfClass:[NSDictionary class]]) return;
+        id hitopVal = params[@"hitopId"];
+        id verVal = params[@"version"];
+        if (![verVal isKindOfClass:[NSString class]] || ((NSString *)verVal).length == 0) return;
+
+        NSString *hitopStr = nil;
+        if ([hitopVal isKindOfClass:[NSNumber class]]) {
+            hitopStr = [hitopVal stringValue];
+        } else if ([hitopVal isKindOfClass:[NSString class]]) {
+            hitopStr = hitopVal;
+        }
+        if (hitopStr.length == 0) return;
+
+        NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kXHBProtectedWatchFacesKey];
+        if (![saved isKindOfClass:[NSArray class]] || saved.count == 0) return;
+
+        BOOL protected = NO;
+        NSString *prefix = [hitopStr stringByAppendingString:@"_"];
+        for (id entry in saved) {
+            if ([entry isKindOfClass:[NSString class]] && [(NSString *)entry hasPrefix:prefix]) {
+                protected = YES;
+                break;
+            }
+        }
+        if (!protected) return;
+
+        if ([self respondsToSelector:@selector(transmitIOSSetDefault:hitopId:version:)]) {
+            long long numericHitopId = [hitopStr longLongValue];
+            ((void (*)(id, SEL, long long, id, id))objc_msgSend)(self,
+                                                                  @selector(transmitIOSSetDefault:hitopId:version:),
+                                                                  numericHitopId,
+                                                                  hitopStr,
+                                                                  verVal);
+        }
+    } @catch (NSException *exception) {}
+}
+
+// 取消试用入口：直接吞掉。setDefaultWatchFace 内部试用分支调它时不真正取消/回滚，
+// 试用到期后表盘不会被清理，也不会被回滚成默认表盘。
+- (void)xhb_cancelTryOutWatchFace:(id)params {
+    // 不调原实现，取消动作无操作。
+}
+
 - (BOOL)xhb_isSupportedMemberSign {
     return YES;
 }
@@ -816,6 +873,19 @@ static void XHBInstallVerifyHook(void) {
         SEL buildSwiz = @selector(xhb_buildAndSaveWatchFaceInfoDic);
         if (class_getInstanceMethod(interactor, buildOrig)) {
             XHBSwizzleInstanceMethod(interactor, buildOrig, buildSwiz);
+        }
+
+        // 设为当前表盘 Hook：试用分支吞下发时，手动补发强制下发。
+        SEL setDefOrig = NSSelectorFromString(@"setDefaultWatchFace:");
+        SEL setDefSwiz = @selector(xhb_setDefaultWatchFace:);
+        if (class_getInstanceMethod(interactor, setDefOrig)) {
+            XHBSwizzleInstanceMethod(interactor, setDefOrig, setDefSwiz);
+        }
+        // 取消试用 Hook：吞掉取消动作，避免试用到期回滚/清理。
+        SEL cancelOrig = NSSelectorFromString(@"cancelTryOutWatchFace:");
+        SEL cancelSwiz = @selector(xhb_cancelTryOutWatchFace:);
+        if (class_getInstanceMethod(interactor, cancelOrig)) {
+            XHBSwizzleInstanceMethod(interactor, cancelOrig, cancelSwiz);
         }
 
         // 会员签名支持性判断：真机返回 NO 时，App 启动会回滚会员表盘到默认表盘。
