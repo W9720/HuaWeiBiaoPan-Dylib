@@ -733,10 +733,11 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 
         if ([self respondsToSelector:@selector(transmitIOSSetDefault:hitopId:version:)]) {
             long long numericHitopId = [hitopStr longLongValue];
+            // hitopId 段传 params 里的原始对象（实锤为 NSNumber），保持类型一致。
             ((void (*)(id, SEL, long long, id, id))objc_msgSend)(self,
                                                                   @selector(transmitIOSSetDefault:hitopId:version:),
                                                                   numericHitopId,
-                                                                  hitopStr,
+                                                                  hitopVal,
                                                                   verVal);
         }
     } @catch (NSException *exception) {}
