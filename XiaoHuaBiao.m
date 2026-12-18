@@ -837,15 +837,15 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 }
 - (void)xhb_removeTrialNotify {}
 - (BOOL)xhb_tryoutWatchFaceIsInExpiredList:(id)arg { return NO; }
-- (void)xhb_setTrialEndHitopId:(id)hitopId {
-    [self xhb_setTrialEndHitopId:hitopId];
-}
+// setter 必须置空：mon13 日志实锤 —— 349s 时 setTrialEndTime 被写入真实到期时间
+// （安装后约 5 分钟），紧接着 transmitTryOutOver 触发回滚。到期判断走的是
+// 内部 ivar + NSTimer，不走 getter，所以只改 getter 无效。置空后 ivar 保持 nil，
+// 到期定时器无对象可安排，回滚永不触发。
+- (void)xhb_setTrialEndHitopId:(id)hitopId {}
 - (id)xhb_trialEndHitopId {
     return nil;
 }
-- (void)xhb_setTrialEndTime:(id)time {
-    [self xhb_setTrialEndTime:time];
-}
+- (void)xhb_setTrialEndTime:(id)time {}
 - (id)xhb_trialEndTime {
     return @(4102444800000LL);
 }
