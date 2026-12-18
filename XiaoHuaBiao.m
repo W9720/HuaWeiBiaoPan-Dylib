@@ -364,8 +364,12 @@ static NSString *XHBUrlEncode(NSString *str) {
             [[UIPasteboard generalPasteboard] setString:log];
             XHBLog(@"log copied to pasteboard, length=%lu", (unsigned long)log.length);
         }
-        NSString *tip = log.length ? @"日志已复制到剪贴板，直接粘贴发我" : @"日志为空";
-        NSString *js = [NSString stringWithFormat:@"alert('%@');", XHBJSEscape(tip)];
+        NSString *tip = log.length ? @"日志已复制，去粘贴" : @"日志为空";
+        // 反馈走按钮文字变化，不依赖 alert（WKWebView 会静默吞掉）。
+        NSString *js = [NSString stringWithFormat:@""
+            "try{var b=window.__xhbBtn;if(b){b.textContent='%@';b.style.background='#34c759';"
+            "setTimeout(function(){b.textContent='日志';b.style.background='#ff3b30';},2000);}}catch(e){}",
+            XHBJSEscape(tip)];
         [message.webView evaluateJavaScript:js completionHandler:nil];
         return;
     }
@@ -428,7 +432,9 @@ static NSString *XHBInjectScriptSource(void) {
     "function addLogBtn(){try{if(window.__xhbBtn)return;var b=document.createElement('div');window.__xhbBtn=b;"
     "b.style.cssText='position:fixed;right:6px;bottom:90px;z-index:2147483647;width:52px;height:52px;border-radius:26px;background:#ff3b30;color:#fff;font-size:11px;text-align:center;line-height:52px;box-shadow:0 2px 8px rgba(0,0,0,.4)';"
     "b.textContent='日志';"
-    "b.onclick=function(){if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.xhbGetLog){try{window.webkit.messageHandlers.xhbGetLog.postMessage('get');}catch(e){alert('取日志失败:'+e);}}else{alert('xhbGetLog 未注册');}};"
+    "b.onclick=function(){b.textContent='...';"
+    "if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.xhbGetLog){try{window.webkit.messageHandlers.xhbGetLog.postMessage('get');}catch(e){b.textContent='失败';}}"
+    "else{b.textContent='未注册';setTimeout(function(){b.textContent='日志';},2000);}};"
     "document.body.appendChild(b);}catch(e){}}"
     "document.addEventListener('DOMContentLoaded',addLogBtn);if(document.body)addLogBtn();"
     "})();";
@@ -835,6 +841,18 @@ static void XHBLog(NSString *fmt, ...) {
 }
 
 static NSString *XHBGetLog(void) {
+    @try {
+        NSString *path = @"/tmp/xhb_watchface.log";
+        NSString *content = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+        if (content.length > 0) {
+            // 完整文件，只防极端超长；取末尾 2MB。
+            if (content.length > 2 * 1024 * 1024) {
+                content = [content substringFromIndex:content.length - 2 * 1024 * 1024];
+            }
+            return content;
+        }
+    } @catch (NSException *e) {}
+    // 落盘失败时回退内存缓冲
     __block NSString *log = @"";
     if (!gXHBLogQueue) return @"";
     dispatch_sync(gXHBLogQueue, ^{
