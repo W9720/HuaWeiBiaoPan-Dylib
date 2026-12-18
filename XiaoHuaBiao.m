@@ -709,6 +709,18 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
     // 不调原实现，取消动作无操作。
 }
 
+// ===== 试用到期回滚的真正出口（dump_methods_out.txt 实锤）=====
+// 之前只掐了 trialstorage 清理和 trialTimer，但“试用结束”最终是通过
+// transmitTryOutOver 系列方法向手表下发回收指令的，这三个口没掐，所以照样回滚。
+- (void)xhb_transmitTryOutOverHitopid:(id)hitopId {}
+- (void)xhb_transmitTryOutOverHitopidFromPurchase:(id)hitopId fromPurchase:(BOOL)fromPurchase {}
+- (void)xhb_transmitTryOutOverNotSendTransmitWatchInfoChangeHitopid:(id)hitopId {}
+// 手表回传回收结果的处理入口：置空，防止收到回传后触发本地清理。
+- (void)xhb_transmitDialRecycleResult:(id)hitopId version:(id)version result:(id)result {}
+// 会员计时器：到点会触发到期检查并走 transmitTryOutOver。置空，计时器不产生。
+- (void)xhb_updateMemberTimer {}
+- (void)xhb_setUpdateMemberTimer:(id)timer {}
+
 - (BOOL)xhb_isSupportedMemberSign {
     return YES;
 }
@@ -1081,7 +1093,13 @@ static void XHBInstallVerifyHook(void) {
                 @"setBluetoothTrialInfoDic:": @"xhb_setBluetoothTrialInfoDic:",
                 @"watchfaceTrialToBuy:": @"xhb_watchfaceTrialToBuy:",
                 @"tryoutWatchFaceIsInMemberExpiredWatchFaces:": @"xhb_tryoutWatchFaceIsInMemberExpiredWatchFaces:",
-                @"startTrialTime": @"xhb_startTrialTime"
+                @"startTrialTime": @"xhb_startTrialTime",
+                @"transmitTryOutOver:hitopId:": @"xhb_transmitTryOutOverHitopid:",
+                @"transmitTryOutOver:hitopId:fromPurchase:": @"xhb_transmitTryOutOverHitopidFromPurchase:fromPurchase:",
+                @"transmitTryOutOverNotSendTransmitWatchInfoChange:hitopId:": @"xhb_transmitTryOutOverNotSendTransmitWatchInfoChangeHitopid:",
+                @"transmitDialRecycleResult:version:result:": @"xhb_transmitDialRecycleResult:version:result:",
+                @"updateMemberTimer": @"xhb_updateMemberTimer",
+                @"setUpdateMemberTimer:": @"xhb_setUpdateMemberTimer:"
             };
             [trialMap enumerateKeysAndObjectsUsingBlock:^(NSString *origName, NSString *swizName, BOOL *stop) {
                 SEL origSel = NSSelectorFromString(origName);
