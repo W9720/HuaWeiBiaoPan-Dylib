@@ -10,8 +10,13 @@
 
 #import <Foundation/Foundation.h>
 #import <WebKit/WebKit.h>
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+
+static void XHBLog(NSString *fmt, ...) __attribute__((format(NSString, 1, 2)));
+static NSString *XHBGetLog(void);
+static NSString *XHBJSEscape(NSString *s);
 
 static NSString *const kXHBTargetHost = @"api-drcn.theme.dbankcloud.cn";
 static NSString *const kXHBBypassHeader = @"X-XHB-Bypass";
@@ -352,6 +357,18 @@ static NSString *XHBUrlEncode(NSString *str) {
 
 @implementation XHBMessageHandler
 - (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
+    XHBLog(@"JS message name=%@ bodyClass=%@", message.name, NSStringFromClass([message.body class]));
+    if ([message.name isEqualToString:@"xhbGetLog"]) {
+        NSString *log = XHBGetLog();
+        if (log.length) {
+            [[UIPasteboard generalPasteboard] setString:log];
+            XHBLog(@"log copied to pasteboard, length=%lu", (unsigned long)log.length);
+        }
+        NSString *tip = log.length ? @"日志已复制到剪贴板，直接粘贴发我" : @"日志为空";
+        NSString *js = [NSString stringWithFormat:@"alert('%@');", XHBJSEscape(tip)];
+        [message.webView evaluateJavaScript:js completionHandler:nil];
+        return;
+    }
     if (![message.name isEqualToString:@"xhbSyncMeta"] || ![message.body isKindOfClass:[NSArray class]]) return;
     for (id item in (NSArray *)message.body) {
         if ([item isKindOfClass:[NSDictionary class]]) {
@@ -408,6 +425,12 @@ static NSString *XHBInjectScriptSource(void) {
     "Object.defineProperty(self,'response',{configurable:true,get:function(){return self.responseType==='json'?JSON.parse(newTxt):newTxt;}});}catch(_){}}"
     "},false);}"
     "return origSend.apply(this,arguments);};"
+    "function addLogBtn(){try{if(window.__xhbBtn)return;var b=document.createElement('div');window.__xhbBtn=b;"
+    "b.style.cssText='position:fixed;right:6px;bottom:90px;z-index:2147483647;width:52px;height:52px;border-radius:26px;background:#ff3b30;color:#fff;font-size:11px;text-align:center;line-height:52px;box-shadow:0 2px 8px rgba(0,0,0,.4)';"
+    "b.textContent='日志';"
+    "b.onclick=function(){if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.xhbGetLog){try{window.webkit.messageHandlers.xhbGetLog.postMessage('get');}catch(e){alert('取日志失败:'+e);}}else{alert('xhbGetLog 未注册');}};"
+    "document.body.appendChild(b);}catch(e){}}"
+    "document.addEventListener('DOMContentLoaded',addLogBtn);if(document.body)addLogBtn();"
     "})();";
 }
 
@@ -469,6 +492,7 @@ static void XHBRestoreProtectedWatchFaces(void) {
 
 static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel);
 static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
+static void XHBLog(NSString *fmt, ...) __attribute__((format(NSString, 1, 2)));
 
 @interface NSObject (XHBWatchFaceInstall)
 - (id)xhb_judgeIsVerifySignWith:(id)model
@@ -765,14 +789,81 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
     // 不调原实现，取消动作无操作。
 }
 
-// 蓝牙下发 operate 语义改写。IDA 静态反编译证据（0x10505e0f4 doSendSetWatchFace）：
+// 蓝牙下发 operate/sign 语义改写。IDA 静态反编译证据（0x10505e0f4 doSendSetWatchFace）：
 //   7 参安装入口 applyWatchFaceResourceToAsset:...isTrial:isNeedSign: 硬编码 operate=5，
-//   且 isTrial 参数根本没参与逻辑 —— 强改 isTrial=NO 无效，手表收到的仍是试用下发，
-//   5 分钟后自行删除（重启后回传列表把本地记录重建为试用）。正式安装入口传的是 operate=1。
-// 这里只把 5 改成 1，其余值透传，避免破坏删除(2)/同步等其它语义。
+//   且 isTrial 参数根本没参与逻辑 —— 强改 isTrial=NO 无效，手表收到的仍是试用下发。
+//   实测只改 operate=5->1 仍回滚：因为 sign 是试用 license 签名，手表端认 sign 不认 operate。
+//   免费/已购表盘成功切换的真实报文是 operate=1,width=0,height=0,syncType=0,sign=nil。
+// 因此：operate==5（试用下发）时，整体改写为免费/已购报文格式，其余值透传，
+//   避免破坏删除(2)/同步等其它语义。
+static NSMutableString *gXHBLogBuffer = nil;
+static dispatch_queue_t gXHBLogQueue = NULL;
+
+static void XHBLogInit(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gXHBLogBuffer = [NSMutableString string];
+        gXHBLogQueue = dispatch_queue_create("com.xhb.log.queue", DISPATCH_QUEUE_SERIAL);
+    });
+}
+
+static void XHBLog(NSString *fmt, ...) {
+    XHBLogInit();
+    va_list args;
+    va_start(args, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+    dispatch_async(gXHBLogQueue, ^{
+        @try {
+            NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], msg];
+            if (gXHBLogBuffer.length > 65536) {
+                [gXHBLogBuffer deleteCharactersInRange:NSMakeRange(0, gXHBLogBuffer.length / 2)];
+            }
+            [gXHBLogBuffer appendString:line];
+            // 同步落盘，防止进程被杀丢日志
+            NSString *path = @"/tmp/xhb_watchface.log";
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+            if (!fh) {
+                [gXHBLogBuffer writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            } else {
+                [fh seekToEndOfFile];
+                [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+                [fh closeFile];
+            }
+        } @catch (NSException *e) {}
+    });
+}
+
+static NSString *XHBGetLog(void) {
+    __block NSString *log = @"";
+    if (!gXHBLogQueue) return @"";
+    dispatch_sync(gXHBLogQueue, ^{
+        log = [gXHBLogBuffer copy] ?: @"";
+    });
+    return log;
+}
+
+static NSString *XHBJSEscape(NSString *s) {
+    if (!s) return @"\"\"";
+    NSMutableString *m = [s mutableCopy];
+    [m replaceOccurrencesOfString:@"\\" withString:@"\\\\" options:0 range:NSMakeRange(0, m.length)];
+    [m replaceOccurrencesOfString:@"\"" withString:@"\\\"" options:0 range:NSMakeRange(0, m.length)];
+    [m replaceOccurrencesOfString:@"\n" withString:@"\\n" options:0 range:NSMakeRange(0, m.length)];
+    [m replaceOccurrencesOfString:@"\r" withString:@"\\r" options:0 range:NSMakeRange(0, m.length)];
+    return [NSString stringWithFormat:@"\"%@\"", m];
+}
+
 - (void)xhb_doSendSetWatchFace:(id)hitopId version:(id)version operate:(int)operate width:(int)width height:(int)height syncType:(int)syncType sign:(id)sign {
+    XHBLog(@"doSend HIT hitopId=%@ version=%@ operate=%d width=%d height=%d syncType=%d sign=%@",
+           hitopId, version, operate, width, height, syncType, sign);
     int realOperate = (operate == 5) ? 1 : operate;
-    [self xhb_doSendSetWatchFace:hitopId version:version operate:realOperate width:width height:height syncType:syncType sign:sign];
+    int realWidth = (operate == 5) ? 0 : width;
+    int realHeight = (operate == 5) ? 0 : height;
+    int realSyncType = (operate == 5) ? 0 : syncType;
+    id realSign = (operate == 5) ? nil : sign;
+    XHBLog(@"doSend FIXED -> operate=%d width=%d height=%d syncType=%d sign=%@",
+           realOperate, realWidth, realHeight, realSyncType, realSign);
+    [self xhb_doSendSetWatchFace:hitopId version:version operate:realOperate width:realWidth height:realHeight syncType:realSyncType sign:realSign];
 }
 
 - (BOOL)xhb_isSupportedMemberSign {
@@ -810,10 +901,14 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 // 试用标记不在参数里，而在 model 的 isTrialWatchFace / isVipFree 里。
 // 调原实现前把 model 的试用标记清零、会员免费标记置 YES，按正式会员下发。
 - (void)xhb_applyWatchFaceResourceToAssetModel:(id)asset version:(id)version width:(id)width height:(id)height model:(id)model isNeedSign:(BOOL)isNeedSign {
+    XHBLog(@"applyModel HIT model=%@ class=%@ keys=%@", model, NSStringFromClass([model class]), [model isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)model allKeys] : @[]);
     @try {
         [model setValue:@NO forKey:@"isTrialWatchFace"];
         [model setValue:@YES forKey:@"isVipFree"];
-    } @catch (NSException *exception) {}
+        XHBLog(@"applyModel cleared isTrialWatchFace/isVipFree");
+    } @catch (NSException *exception) {
+        XHBLog(@"applyModel setValue EXC %@", exception);
+    }
     [self xhb_applyWatchFaceResourceToAssetModel:asset version:version width:width height:height model:model isNeedSign:isNeedSign];
 }
 
@@ -826,6 +921,7 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 
 // 手表同步入口：强制 isTryOut=NO，重进本地表盘列表不再显示"试用中"。
 - (void)xhb_handleWatchFaceInfo:(id)watchFaceInfo isPreset:(BOOL)isPreset hitopId:(id)hitopId version:(id)version installedWatchFaceArray:(id)ia presetWatchFaceArray:(id)pa installedWatchFaceIds:(id)ids presetWatchFaceIds:(id)pids isSupportDelete:(BOOL)del isGooglePreset:(BOOL)gp isSupportDIY:(BOOL)diy isTryOut:(BOOL)isTryOut installedWatchFaceInfoMDic:(id)dic {
+    XHBLog(@"handleWFInfo HIT hitopId=%@ version=%@ isTryOut=%d watchFaceInfoClass=%@", hitopId, version, isTryOut, NSStringFromClass([watchFaceInfo class]));
     [self xhb_handleWatchFaceInfo:watchFaceInfo isPreset:isPreset hitopId:hitopId version:version installedWatchFaceArray:ia presetWatchFaceArray:pa installedWatchFaceIds:ids presetWatchFaceIds:pids isSupportDelete:del isGooglePreset:gp isSupportDIY:diy isTryOut:NO installedWatchFaceInfoMDic:dic];
 }
 
@@ -872,7 +968,9 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 // 策略：setter 置空（计时起点/计时器/试用标记都不产生）、
 //       getter 返回 nil、BOOL 判断返回 NO、通知与计时入口置空。
 - (void)xhb_getTrialRemainTime:(id)arg {}
-- (void)xhb_setWatchFaceTrialInfo:(BOOL)isTrial hitopId:(id)hitopId version:(id)version width:(int)width heich:(int)heich {}
+- (void)xhb_setWatchFaceTrialInfo:(BOOL)isTrial hitopId:(id)hitopId version:(id)version width:(int)width heich:(int)heich {
+    XHBLog(@"setTrialInfo HIT isTrial=%d hitopId=%@ version=%@", isTrial, hitopId, version);
+}
 - (void)xhb_setTrialDic:(id)dic {}
 - (id)xhb_trialDic { return nil; }
 - (void)xhb_removeTrialNotify {}
@@ -900,7 +998,9 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 static void XHBInstallVerifyHook(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        XHBLog(@"XHBInstallVerifyHook BEGIN");
         Class interactor = NSClassFromString(@"HWWatchFaceInteractor");
+        XHBLog(@"interactor class = %@", interactor);
         SEL originalSelector = NSSelectorFromString(@"judgeIsVerifySignWith:operateType:verifyResult:");
         SEL replacementSelector = @selector(xhb_judgeIsVerifySignWith:operateType:verifyResult:);
         if (!interactor || !class_getInstanceMethod(interactor, originalSelector)) return;
@@ -1130,12 +1230,18 @@ static void XHBInstallVerifyHook(void) {
 static void XHBSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel) {
     Method origMethod = class_getInstanceMethod(cls, origSel);
     Method swizMethod = class_getInstanceMethod(cls, swizSel);
-    if (!origMethod || !swizMethod) return;
+    if (!origMethod || !swizMethod) {
+        XHBLog(@"SWIZZLE FAIL cls=%@ orig=%@ swiz=%@ origMethod=%p swizMethod=%p",
+               NSStringFromClass(cls), NSStringFromSelector(origSel), NSStringFromSelector(swizSel),
+               origMethod, swizMethod);
+        return;
+    }
     if (class_addMethod(cls, origSel, method_getImplementation(swizMethod), method_getTypeEncoding(swizMethod))) {
         class_replaceMethod(cls, swizSel, method_getImplementation(origMethod), method_getTypeEncoding(origMethod));
     } else {
         method_exchangeImplementations(origMethod, swizMethod);
     }
+    XHBLog(@"SWIZZLE OK cls=%@ orig=%@", NSStringFromClass(cls), NSStringFromSelector(origSel));
 }
 
 static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel) {
@@ -1178,7 +1284,9 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel) {
 - (instancetype)xhb_init {
     WKUserContentController *ucc = [self xhb_init];
     if (ucc) {
-        [ucc addScriptMessageHandler:[[XHBMessageHandler alloc] init] name:@"xhbSyncMeta"];
+        XHBMessageHandler *handler = [[XHBMessageHandler alloc] init];
+        [ucc addScriptMessageHandler:handler name:@"xhbSyncMeta"];
+        [ucc addScriptMessageHandler:handler name:@"xhbGetLog"];
         WKUserScript *script = [[WKUserScript alloc] initWithSource:XHBInjectScriptSource()
                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                                    forMainFrameOnly:YES];
@@ -1193,6 +1301,7 @@ __attribute__((constructor))
 static void XHBPluginInit(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        XHBLog(@"XHBPluginInit constructor fired");
         [NSURLProtocol registerClass:[XHBURLProtocol class]];
         XHBInstallVerifyHook();
         XHBSwizzleClassMethod([NSURLSessionConfiguration class],
