@@ -717,8 +717,9 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 - (void)xhb_transmitTryOutOverNotSendTransmitWatchInfoChangeHitopid:(id)hitopId {}
 // 手表回传回收结果的处理入口：置空，防止收到回传后触发本地清理。
 - (void)xhb_transmitDialRecycleResult:(id)hitopId version:(id)version result:(id)result {}
-// 会员计时器：到点会触发到期检查并走 transmitTryOutOver。置空，计时器不产生。
-- (void)xhb_updateMemberTimer {}
+// 会员计时器：到点会触发到期检查并走 transmitTryOutOver。getter 恒返回 nil，
+// setter 置空，计时器不产生；返回 id 以兼容原方法可能返回对象类型的调用约定。
+- (id)xhb_updateMemberTimer { return nil; }
 - (void)xhb_setUpdateMemberTimer:(id)timer {}
 
 - (BOOL)xhb_isSupportedMemberSign {
