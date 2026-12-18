@@ -550,6 +550,8 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 - (void)xhb_setDefaultWatchFace:(id)params;
 // 取消试用入口：直接吞掉，即使走到 cancel 分支也不真正取消/回滚。
 - (void)xhb_cancelTryOutWatchFace:(id)params;
+// 蓝牙下发 operate 语义改写：试用安装(5)改写为正式安装(1)，其余透传。
+- (void)xhb_doSendSetWatchFace:(id)hitopId version:(id)version operate:(int)operate width:(int)width height:(int)height syncType:(int)syncType sign:(id)sign;
 @end
 
 @implementation NSObject (XHBWatchFaceInstall)
@@ -761,6 +763,16 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
     // 不调原实现，取消动作无操作。
 }
 
+// 蓝牙下发 operate 语义改写。IDA 静态反编译证据（0x10505e0f4 doSendSetWatchFace）：
+//   7 参安装入口 applyWatchFaceResourceToAsset:...isTrial:isNeedSign: 硬编码 operate=5，
+//   且 isTrial 参数根本没参与逻辑 —— 强改 isTrial=NO 无效，手表收到的仍是试用下发，
+//   5 分钟后自行删除（重启后回传列表把本地记录重建为试用）。正式安装入口传的是 operate=1。
+// 这里只把 5 改成 1，其余值透传，避免破坏删除(2)/同步等其它语义。
+- (void)xhb_doSendSetWatchFace:(id)hitopId version:(id)version operate:(int)operate width:(int)width height:(int)height syncType:(int)syncType sign:(id)sign {
+    int realOperate = (operate == 5) ? 1 : operate;
+    [self xhb_doSendSetWatchFace:hitopId version:version operate:realOperate width:width height:height syncType:syncType sign:sign];
+}
+
 - (BOOL)xhb_isSupportedMemberSign {
     return YES;
 }
@@ -913,10 +925,19 @@ static void XHBInstallVerifyHook(void) {
             XHBSwizzleInstanceMethod(interactor, cancelOrig, cancelSwiz);
         }
 
+        Class manager = NSClassFromString(@"HWWatchFaceManager");
+
+        // 蓝牙下发 operate 改写 Hook：试用安装(5) -> 正式安装(1)。
+        // 这是手表端不回滚、列表不显示"试用中"的关键，必须先于一切安装动作生效。
+        SEL doSendOrig = NSSelectorFromString(@"doSendSetWatchFace:version:operate:width:height:syncType:sign:");
+        SEL doSendSwiz = @selector(xhb_doSendSetWatchFace:version:operate:width:height:syncType:sign:);
+        if (manager && class_getInstanceMethod(manager, doSendOrig)) {
+            XHBSwizzleInstanceMethod(manager, doSendOrig, doSendSwiz);
+        }
+
         // 会员签名支持性判断：真机返回 NO 时，App 启动会回滚会员表盘到默认表盘。
         // 与 memberStatus=1 保持一致，恒返回 YES。Interactor 与 Manager 都覆盖，
         // 防止任一类上存在同名方法却未被 Hook。
-        Class manager = NSClassFromString(@"HWWatchFaceManager");
         SEL supportOrig = NSSelectorFromString(@"isSupportedMemberSign");
         SEL supportSwiz = @selector(xhb_isSupportedMemberSign);
         for (Class cls in @[ manager, interactor ]) {
