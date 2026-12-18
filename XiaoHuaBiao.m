@@ -709,7 +709,7 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
     // 不调原实现，取消动作无操作。
 }
 
-// ===== 试用到期回滚的真正出口（dump_methods_out.txt 实锤）=====
+// ===== 试用到期回滚的真正出口（dump_methods_out.txt 实锤，全在 HWWatchFaceInteractor 上）=====
 // 之前只掐了 trialstorage 清理和 trialTimer，但“试用结束”最终是通过
 // transmitTryOutOver 系列方法向手表下发回收指令的，这三个口没掐，所以照样回滚。
 - (void)xhb_transmitTryOutOverHitopid:(id)hitopId {}
