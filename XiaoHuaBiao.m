@@ -817,11 +817,12 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 + (void)xhb_observerRemoveExpiredWithForce:(BOOL)force {}
 + (void)xhb_observerRemoveFromCacheWithId:(id)hitopid {}
 
-// ===== HWWatchFaceInteractor 试用状态方法（Frida 实测类型编码对齐）=====
-// 策略：setter 置空（计时起点/计时器/试用标记都不产生）、
-//       getter 返回 nil、BOOL 判断返回 NO、通知与计时入口置空。
-// 永久试用策略下，试用信息的写入/读取/计时必须真实生效（否则 App 与手表都看不到“试用中”），
-// 只保留“禁止弹购买框 / 禁止到期清理”这几处拦截。
+// ===== HWWatchFaceInteractor 试用状态方法（Frida 实测类型编码已复核）=====
+// 关键实锤：Frida 显示 trialEndTime/trialEndHitopId 返回 id（@16@0:8），
+// 但内存实例实际存的是 NSNumber（毫秒时间戳）。之前把 getter 放行透传，
+// 读到的是真实到期时间，到期后 App 判定试用结束 → 走 transmitTryOutOver 回滚。
+// 永久试用策略下：到期时间 getter 恒返回远期时间戳，让“是否到期”判断永不成立；
+// 到期 hitopId 恒返回 nil，让“哪个表盘到期”判断无目标。
 - (void)xhb_getTrialRemainTime:(id)arg {
     [self xhb_getTrialRemainTime:arg];
 }
@@ -840,13 +841,13 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
     [self xhb_setTrialEndHitopId:hitopId];
 }
 - (id)xhb_trialEndHitopId {
-    return [self xhb_trialEndHitopId];
+    return nil;
 }
 - (void)xhb_setTrialEndTime:(id)time {
     [self xhb_setTrialEndTime:time];
 }
 - (id)xhb_trialEndTime {
-    return [self xhb_trialEndTime];
+    return @(4102444800000LL);
 }
 - (void)xhb_setTrialTimer:(id)timer {}
 - (id)xhb_trialTimer { return nil; }
