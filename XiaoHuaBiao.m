@@ -568,89 +568,37 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 
     id result = [self xhb_judgeIsVerifySignWith:model operateType:1 verifyResult:callback];
 
-    // 补齐本地安装记录：下发成功后把 hitopId/version 写入已安装列表，
-    // 避免返回详情页时因查不到安装记录而显示“未安装/安装中100%”。
+    // ===== 永久试用策略 =====
+    // 关键结论（Frida 实锤）：手表端对会员表盘有两套判定 ——
+    //   试用中 → 允许使用；非试用 + 非会员（isVip=0）→ 拒绝设为当前并回收。
+    // 之前把表盘伪装成“已购买”（写 watchFaceIdStore/purchasedInfo、清 trial）
+    // 反而让手表拿到“非试用 + 非会员”，于是切走后被回收。
+    // 因此改为：写入试用存储并把到期时间抬到远期，让 App 与手表都按
+    // “试用中且永不到期”处理。这条状态是用户实测过可以正常工作的。
     @try {
         NSString *hitopId = [model valueForKey:@"hitopId"];
         NSString *version = [model valueForKey:@"version"];
         if (hitopId.length && version.length) {
-            NSMutableDictionary *list = [[self valueForKey:@"watchFaceInstalledList"] mutableCopy];
-            if (!list) list = [NSMutableDictionary dictionary];
-            [list setObject:version forKey:hitopId];
-            [self setValue:list forKey:@"watchFaceInstalledList"];
-
-            // 同时写入持久化 Store：getCurrentWatchFaceInfo -> watchFaceIdStore。
-            // 该字段是本地表盘列表（逗号分隔 hitopId_version）的真实数据源，
-            // 写内存字典只能撑本次运行，杀进程重开后仍会丢记录。
             NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-            NSMutableDictionary *info = [[ud objectForKey:@"getCurrentWatchFaceInfo"] mutableCopy];
-            if (!info) info = [NSMutableDictionary dictionary];
 
-            NSString *store = [info objectForKey:@"watchFaceIdStore"];
-            if (![store isKindOfClass:[NSString class]]) store = @"";
-            NSString *entry = [NSString stringWithFormat:@"%@_%@", hitopId, version];
+            // 1) 试用存储 trialstorage：key = hitopId，value = JSON NSData（实测结构）。
+            NSMutableDictionary *ts = [[ud objectForKey:@"trialstorage"] mutableCopy];
+            if (!ts) ts = [NSMutableDictionary dictionary];
+            NSMutableDictionary *rec = [NSMutableDictionary dictionary];
+            rec[@"hitopId"] = hitopId;
+            rec[@"version"] = version;
+            rec[@"title"] = @"";
+            // 2100-01-01 00:00:00 (ms)：把试用到期时间抬到远期，试用永不结束。
+            rec[@"watchFaceTrialTime"] = @(4102444800000LL);
+            rec[@"startTime"] = @((long long)([[NSDate date] timeIntervalSince1970] * 1000));
+            NSData *json = [NSJSONSerialization dataWithJSONObject:rec options:0 error:nil];
+            if (json) ts[hitopId] = json;
+            [ud setObject:ts forKey:@"trialstorage"];
 
-            NSMutableArray<NSString *> *items = [[store componentsSeparatedByString:@","] mutableCopy];
-            [items removeObject:@""];
-            if (![items containsObject:entry]) {
-                [items addObject:entry];
-            }
-            info[@"watchFaceIdStore"] = [items componentsJoinedByString:@","];
-            // 把当前表盘也指向刚装上的表盘，避免“当前表盘”字段仍是旧值。
-            info[@"currentWatchFaceId"] = entry;
+            // 2) 全局试用到期时间戳：部分判断直接读这个 key。
+            [ud setObject:@(4102444800000LL) forKey:@"watchFaceTrialTime"];
 
-            // purchasedInfo 为空会导致会员表盘不进“已购买”列表，本地列表不显示。
-            // 安装成功后把 entry 追加进 purchasedInfo 数组。
-            id purchased = info[@"purchasedInfo"];
-            NSMutableArray<NSString *> *purchasedItems = nil;
-            if ([purchased isKindOfClass:[NSArray class]]) {
-                purchasedItems = [purchased mutableCopy];
-            } else {
-                purchasedItems = [NSMutableArray array];
-            }
-            if (![purchasedItems containsObject:entry]) {
-                [purchasedItems addObject:entry];
-            }
-            info[@"purchasedInfo"] = purchasedItems;
-
-            // 清掉试用标记：把 hitopId 相关试用字段从 info 与全局 defaults 中移除，
-            // 避免本地列表把它显示成“试用中”，试用倒计时到期后触发回滚。
-            for (NSString *key in [info allKeys]) {
-                NSString *lower = [key lowercaseString];
-                if ([lower containsString:@"trial"] || [lower containsString:@"tryout"]) {
-                    [info removeObjectForKey:key];
-                }
-            }
-            for (NSString *key in [ud dictionaryRepresentation].allKeys) {
-                NSString *lower = [key lowercaseString];
-                if ([lower containsString:@"trial"] && [lower containsString:hitopId]) {
-                    [ud removeObjectForKey:key];
-                }
-            }
-            // 试用存储键：把该表盘从试用列表里剔除。
-            // Frida 实测真实键名是 "trialstorage"（全小写 s），之前写成 trialStorage 打空了。
-            NSArray<NSString *> *trialKeys = @[@"trialstorage", @"trialStorage"];
-            for (NSString *tk in trialKeys) {
-                id trialStore = [ud objectForKey:tk];
-                if ([trialStore isKindOfClass:[NSDictionary class]]) {
-                    NSMutableDictionary *ts = [trialStore mutableCopy];
-                    [ts removeObjectForKey:hitopId];
-                    [ud setObject:ts forKey:tk];
-                } else if ([trialStore isKindOfClass:[NSArray class]]) {
-                    NSMutableArray *ts = [trialStore mutableCopy];
-                    [ts removeObject:hitopId];
-                    [ud setObject:ts forKey:tk];
-                }
-            }
-
-            [ud setObject:info forKey:@"getCurrentWatchFaceInfo"];
-            // 立即落盘，防止进程被杀时 NSUserDefaults 尚未同步而丢记录。
             [ud synchronize];
-
-            // 加入持久化保护列表：以后 buildAndSaveWatchFaceInfoDic 全量重建
-            // watchFaceIdStore 时，会自动把这里登记的会员表盘补写回去，
-            // 避免"安装成功 → 杀进程 → 试用中 → 表盘被清理/消失"。
-            XHBProtectWatchFaceEntry(entry);
         }
     } @catch (NSException *exception) {}
 
@@ -786,37 +734,35 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 - (id)xhb_recycleHitopid { return nil; }
 - (void)xhb_setRecycleHitopid:(id)hitopId {}
 
-// 安装入口强制非试用：bypass 安装一律按“正式会员”身份下发，
-// 避免 licenseResp 被误判为试用 license 而带试用倒计时。
+// 安装入口：永久试用策略下按“试用身份”下发，手表据此允许使用该表盘。
 - (void)xhb_applyWatchFaceResourceToAsset:(id)asset version:(id)version width:(id)width height:(id)height isTrial:(BOOL)isTrial isNeedSign:(BOOL)isNeedSign {
-    [self xhb_applyWatchFaceResourceToAsset:asset version:version width:width height:height isTrial:NO isNeedSign:isNeedSign];
+    [self xhb_applyWatchFaceResourceToAsset:asset version:version width:width height:height isTrial:YES isNeedSign:isNeedSign];
 }
 
 // 6 参数安装入口（Frida 日志证实的真实安装链路）：
-// 试用标记不在参数里，而在 model 的 isTrialWatchFace / isVipFree 里。
-// 调原实现前把 model 的试用标记清零、会员免费标记置 YES，按正式会员下发。
+// 永久试用策略下把 model 标记为试用身份，手表端才会允许使用该表盘。
 - (void)xhb_applyWatchFaceResourceToAssetModel:(id)asset version:(id)version width:(id)width height:(id)height model:(id)model isNeedSign:(BOOL)isNeedSign {
     @try {
-        [model setValue:@NO forKey:@"isTrialWatchFace"];
+        [model setValue:@YES forKey:@"isTrialWatchFace"];
         [model setValue:@YES forKey:@"isVipFree"];
     } @catch (NSException *exception) {}
     [self xhb_applyWatchFaceResourceToAssetModel:asset version:version width:width height:height model:model isNeedSign:isNeedSign];
 }
 
-// HWWatchFaceDownloadModel 试用/会员标记：恒非试用 + 会员免费。
-// 覆盖安装链路与本地列表判定（列表里"试用中"标签读的就是这两个字段）。
-- (BOOL)xhb_isTrialWatchFace { return NO; }
+// HWWatchFaceDownloadModel 试用标记：永久试用策略下恒为试用身份，
+// 让 App 与手表都按“试用中”处理（这是实测可正常工作的状态）。
+- (BOOL)xhb_isTrialWatchFace { return YES; }
 - (void)xhb_setIsTrialWatchFace:(BOOL)trial {}
 - (BOOL)xhb_isVipFree { return YES; }
 - (void)xhb_setIsVipFree:(BOOL)vip {}
 
-// 手表同步入口：强制 isTryOut=NO，重进本地表盘列表不再显示"试用中"。
+// 手表同步入口：永久试用策略下按“试用中”同步，手表端才会允许使用该表盘。
 - (void)xhb_handleWatchFaceInfo:(id)watchFaceInfo isPreset:(BOOL)isPreset hitopId:(id)hitopId version:(id)version installedWatchFaceArray:(id)ia presetWatchFaceArray:(id)pa installedWatchFaceIds:(id)ids presetWatchFaceIds:(id)pids isSupportDelete:(BOOL)del isGooglePreset:(BOOL)gp isSupportDIY:(BOOL)diy isTryOut:(BOOL)isTryOut installedWatchFaceInfoMDic:(id)dic {
-    [self xhb_handleWatchFaceInfo:watchFaceInfo isPreset:isPreset hitopId:hitopId version:version installedWatchFaceArray:ia presetWatchFaceArray:pa installedWatchFaceIds:ids presetWatchFaceIds:pids isSupportDelete:del isGooglePreset:gp isSupportDIY:diy isTryOut:NO installedWatchFaceInfoMDic:dic];
+    [self xhb_handleWatchFaceInfo:watchFaceInfo isPreset:isPreset hitopId:hitopId version:version installedWatchFaceArray:ia presetWatchFaceArray:pa installedWatchFaceIds:ids presetWatchFaceIds:pids isSupportDelete:del isGooglePreset:gp isSupportDIY:diy isTryOut:YES installedWatchFaceInfoMDic:dic];
 }
 
-// 试用机制：active 恒返回 NO，setActive: 置空，让 App 永不把会员表盘判为“试用中”。
-- (BOOL)xhb_trialActive { return NO; }
+// 试用机制：永久试用策略下 active 恒为 YES（表示试用进行中且不结束）。
+- (BOOL)xhb_trialActive { return YES; }
 - (void)xhb_trialSetActive:(id)active {}
 
 // 试用过期通知：置空，不向手表下发“试用到期回滚默认表盘”通知。
@@ -825,14 +771,18 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 // WFTrialStorage 类方法 Hook：试用标记/到期清理的真实执行者。
 // 实测类型编码：setActiveWithHitopid: v24@0:8@16；saveWatchThemeWithHitopid:trial:title: v40@0:8@16@24@32；
 // removeExpiredWithForce: v20@0:8B16；trialInProgress/setTrialInProgress:/stillTrialInProgress 均为 BOOL。
-+ (void)xhb_wftrialStorageSetActiveWithHitopid:(id)hitopid {}
-+ (void)xhb_wftrialStorageSaveWatchThemeWithHitopid:(id)hitopid trial:(BOOL)trial title:(id)title {
-    // 放行原实现（trial 强制 NO）：安装落库链路依赖它，置空会让安装流程停在“安装中100%”。
-    [self xhb_wftrialStorageSaveWatchThemeWithHitopid:hitopid trial:NO title:title];
++ (void)xhb_wftrialStorageSetActiveWithHitopid:(id)hitopid {
+    // 放行原实现：试用激活状态需要真实写入，App/手表据此认定“试用中”。
+    [self xhb_wftrialStorageSetActiveWithHitopid:hitopid];
 }
-+ (BOOL)xhb_wftrialStorageTrialInProgress { return NO; }
++ (void)xhb_wftrialStorageSaveWatchThemeWithHitopid:(id)hitopid trial:(BOOL)trial title:(id)title {
+    // 放行原实现并保持 trial=YES：永久试用策略依赖这条试用落库链路，
+    // 置空或强制 NO 会让手表拿到“非试用+非会员”而回收表盘。
+    [self xhb_wftrialStorageSaveWatchThemeWithHitopid:hitopid trial:YES title:title];
+}
++ (BOOL)xhb_wftrialStorageTrialInProgress { return YES; }
 + (void)xhb_wftrialStorageSetTrialInProgress:(BOOL)inProgress {}
-+ (BOOL)xhb_wftrialStorageStillTrialInProgress { return NO; }
++ (BOOL)xhb_wftrialStorageStillTrialInProgress { return YES; }
 + (void)xhb_wftrialStorageRemoveExpiredWithForce:(BOOL)force {}
 + (void)xhb_wftrialStorageRemoveFromCacheWithId:(id)hitopid {}
 + (void)xhb_wftrialStoragePreRemove {}
@@ -840,8 +790,8 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 
 // WFTrialThemesInstallObserver 类方法 Hook：
 // 安装/下载结果回调是安装流程闭环的关键，绝不能置空 —— 置空会让流程停在“安装中100%”，
-// 资源永远传不到手表（实测：下载 100% 后无任何 install 回调、applyWatchFaceResource 0 次调用）。
-// 这里只压制“试用”语义：saveWatchTheme 的 trial 强制 NO，安装/下载结果原样放行。
+// 资源永远传不到手表。永久试用策略下 saveWatchTheme 保持 trial=YES，
+// 安装/下载结果原样放行；仅拦截“到期清理/缓存移除”。
 + (void)xhb_observerTransmitInstallWatchFaceResultWithHitopid:(id)hitopid version:(id)version state:(id)state {
     [self xhb_observerTransmitInstallWatchFaceResultWithHitopid:hitopid version:version state:state];
 }
@@ -849,7 +799,7 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
     [self xhb_observerTransmitDownloadWatchFaceResultWithHitopid:hitopid version:version state:state];
 }
 + (void)xhb_observerSaveWatchThemeWithHitopid:(id)hitopid trial:(BOOL)trial title:(id)title {
-    [self xhb_observerSaveWatchThemeWithHitopid:hitopid trial:NO title:title];
+    [self xhb_observerSaveWatchThemeWithHitopid:hitopid trial:YES title:title];
 }
 + (void)xhb_observerRemoveExpiredWithForce:(BOOL)force {}
 + (void)xhb_observerRemoveFromCacheWithId:(id)hitopid {}
@@ -857,27 +807,59 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 // ===== HWWatchFaceInteractor 试用状态方法（Frida 实测类型编码对齐）=====
 // 策略：setter 置空（计时起点/计时器/试用标记都不产生）、
 //       getter 返回 nil、BOOL 判断返回 NO、通知与计时入口置空。
-- (void)xhb_getTrialRemainTime:(id)arg {}
-- (void)xhb_setWatchFaceTrialInfo:(BOOL)isTrial hitopId:(id)hitopId version:(id)version width:(int)width heich:(int)heich {}
-- (void)xhb_setTrialDic:(id)dic {}
-- (id)xhb_trialDic { return nil; }
+// 永久试用策略下，试用信息的写入/读取/计时必须真实生效（否则 App 与手表都看不到“试用中”），
+// 只保留“禁止弹购买框 / 禁止到期清理”这几处拦截。
+- (void)xhb_getTrialRemainTime:(id)arg {
+    [self xhb_getTrialRemainTime:arg];
+}
+- (void)xhb_setWatchFaceTrialInfo:(BOOL)isTrial hitopId:(id)hitopId version:(id)version width:(int)width heich:(int)heich {
+    [self xhb_setWatchFaceTrialInfo:YES hitopId:hitopId version:version width:width heich:heich];
+}
+- (void)xhb_setTrialDic:(id)dic {
+    [self xhb_setTrialDic:dic];
+}
+- (id)xhb_trialDic {
+    return [self xhb_trialDic];
+}
 - (void)xhb_removeTrialNotify {}
 - (BOOL)xhb_tryoutWatchFaceIsInExpiredList:(id)arg { return NO; }
-- (void)xhb_setTrialEndHitopId:(id)hitopId {}
-- (id)xhb_trialEndHitopId { return nil; }
-- (void)xhb_setTrialEndTime:(id)time {}
-- (id)xhb_trialEndTime { return nil; }
+- (void)xhb_setTrialEndHitopId:(id)hitopId {
+    [self xhb_setTrialEndHitopId:hitopId];
+}
+- (id)xhb_trialEndHitopId {
+    return [self xhb_trialEndHitopId];
+}
+- (void)xhb_setTrialEndTime:(id)time {
+    [self xhb_setTrialEndTime:time];
+}
+- (id)xhb_trialEndTime {
+    return [self xhb_trialEndTime];
+}
 - (void)xhb_setTrialTimer:(id)timer {}
 - (id)xhb_trialTimer { return nil; }
-- (void)xhb_setTrialHitopIdToDetail:(id)detail {}
-- (id)xhb_trialHitopIdToDetail { return nil; }
-- (void)xhb_setTempTrialDic:(id)dic {}
-- (id)xhb_tempTrialDic { return nil; }
-- (id)xhb_bluetoothTrialInfoDic { return nil; }
-- (void)xhb_setBluetoothTrialInfoDic:(id)dic {}
+- (void)xhb_setTrialHitopIdToDetail:(id)detail {
+    [self xhb_setTrialHitopIdToDetail:detail];
+}
+- (id)xhb_trialHitopIdToDetail {
+    return [self xhb_trialHitopIdToDetail];
+}
+- (void)xhb_setTempTrialDic:(id)dic {
+    [self xhb_setTempTrialDic:dic];
+}
+- (id)xhb_tempTrialDic {
+    return [self xhb_tempTrialDic];
+}
+- (id)xhb_bluetoothTrialInfoDic {
+    return [self xhb_bluetoothTrialInfoDic];
+}
+- (void)xhb_setBluetoothTrialInfoDic:(id)dic {
+    [self xhb_setBluetoothTrialInfoDic:dic];
+}
 - (void)xhb_watchfaceTrialToBuy:(id)arg {}
 - (BOOL)xhb_tryoutWatchFaceIsInMemberExpiredWatchFaces:(id)arg { return NO; }
-- (void)xhb_startTrialTime {}
+- (void)xhb_startTrialTime {
+    [self xhb_startTrialTime];
+}
 
 @end
 
@@ -886,6 +868,14 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 static void XHBInstallVerifyHook(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        // 永久试用策略不再需要“正式列表保护”，清空历史遗留的保护表盘，
+        // 避免它们被 buildAndSaveWatchFaceInfoDic 补写回正式已购列表，
+        // 进而让手表端判定为“非试用 + 非会员”而回收。
+        @try {
+            [[NSUserDefaults standardUserDefaults] removeObjectForKey:kXHBProtectedWatchFacesKey];
+            [[NSUserDefaults standardUserDefaults] synchronize];
+        } @catch (NSException *exception) {}
+
         Class interactor = NSClassFromString(@"HWWatchFaceInteractor");
         SEL originalSelector = NSSelectorFromString(@"judgeIsVerifySignWith:operateType:verifyResult:");
         SEL replacementSelector = @selector(xhb_judgeIsVerifySignWith:operateType:verifyResult:);
