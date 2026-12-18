@@ -731,14 +731,26 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
         }
         if (!protected) return;
 
-        if ([self respondsToSelector:@selector(transmitIOSSetDefault:hitopId:version:)]) {
-            long long numericHitopId = [hitopStr longLongValue];
-            // hitopId 段传 params 里的原始对象（实锤为 NSNumber），保持类型一致。
-            ((void (*)(id, SEL, long long, id, id))objc_msgSend)(self,
-                                                                  @selector(transmitIOSSetDefault:hitopId:version:),
-                                                                  numericHitopId,
-                                                                  hitopVal,
-                                                                  verVal);
+        // 真正下发点到手表的方法在 HWWatchFaceManager 上（实测对已购表盘调用可立即切换）：
+        //   - doSendSetWatchFace:version:operate:width:height:syncType:sign:
+        //   参数实测（免费/已购表盘成功切换时的真实值）：
+        //   hitopId(字符串) / version(字符串) / operate=1 / width=0 / height=0 / syncType=0 / sign=nil
+        // 原 setDefaultWatchFace 对会员表盘走 cancel 分支，从不调用它，所以补一次。
+        Class managerCls = NSClassFromString(@"HWWatchFaceManager");
+        if (managerCls && [managerCls respondsToSelector:@selector(sharedInstance)]) {
+            id manager = [managerCls performSelector:@selector(sharedInstance)];
+            SEL sendSel = NSSelectorFromString(@"doSendSetWatchFace:version:operate:width:height:syncType:sign:");
+            if (manager && [manager respondsToSelector:sendSel]) {
+                ((void (*)(id, SEL, id, id, int, int, int, int, id))objc_msgSend)(manager,
+                                                                                  sendSel,
+                                                                                  hitopStr,
+                                                                                  verVal,
+                                                                                  1,
+                                                                                  0,
+                                                                                  0,
+                                                                                  0,
+                                                                                  nil);
+            }
         }
     } @catch (NSException *exception) {}
 }
@@ -814,7 +826,10 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 // 实测类型编码：setActiveWithHitopid: v24@0:8@16；saveWatchThemeWithHitopid:trial:title: v40@0:8@16@24@32；
 // removeExpiredWithForce: v20@0:8B16；trialInProgress/setTrialInProgress:/stillTrialInProgress 均为 BOOL。
 + (void)xhb_wftrialStorageSetActiveWithHitopid:(id)hitopid {}
-+ (void)xhb_wftrialStorageSaveWatchThemeWithHitopid:(id)hitopid trial:(BOOL)trial title:(id)title {}
++ (void)xhb_wftrialStorageSaveWatchThemeWithHitopid:(id)hitopid trial:(BOOL)trial title:(id)title {
+    // 放行原实现（trial 强制 NO）：安装落库链路依赖它，置空会让安装流程停在“安装中100%”。
+    [self xhb_wftrialStorageSaveWatchThemeWithHitopid:hitopid trial:NO title:title];
+}
 + (BOOL)xhb_wftrialStorageTrialInProgress { return NO; }
 + (void)xhb_wftrialStorageSetTrialInProgress:(BOOL)inProgress {}
 + (BOOL)xhb_wftrialStorageStillTrialInProgress { return NO; }
@@ -823,10 +838,19 @@ static void XHBSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel);
 + (void)xhb_wftrialStoragePreRemove {}
 + (void)xhb_wftrialStorageRemovePendingNotifications {}
 
-// WFTrialThemesInstallObserver 类方法 Hook：安装/下载结果不再以“试用”身份落库。
-+ (void)xhb_observerTransmitInstallWatchFaceResultWithHitopid:(id)hitopid version:(id)version state:(id)state {}
-+ (void)xhb_observerTransmitDownloadWatchFaceResultWithHitopid:(id)hitopid version:(id)version state:(id)state {}
-+ (void)xhb_observerSaveWatchThemeWithHitopid:(id)hitopid trial:(BOOL)trial title:(id)title {}
+// WFTrialThemesInstallObserver 类方法 Hook：
+// 安装/下载结果回调是安装流程闭环的关键，绝不能置空 —— 置空会让流程停在“安装中100%”，
+// 资源永远传不到手表（实测：下载 100% 后无任何 install 回调、applyWatchFaceResource 0 次调用）。
+// 这里只压制“试用”语义：saveWatchTheme 的 trial 强制 NO，安装/下载结果原样放行。
++ (void)xhb_observerTransmitInstallWatchFaceResultWithHitopid:(id)hitopid version:(id)version state:(id)state {
+    [self xhb_observerTransmitInstallWatchFaceResultWithHitopid:hitopid version:version state:state];
+}
++ (void)xhb_observerTransmitDownloadWatchFaceResultWithHitopid:(id)hitopid version:(id)version state:(id)state {
+    [self xhb_observerTransmitDownloadWatchFaceResultWithHitopid:hitopid version:version state:state];
+}
++ (void)xhb_observerSaveWatchThemeWithHitopid:(id)hitopid trial:(BOOL)trial title:(id)title {
+    [self xhb_observerSaveWatchThemeWithHitopid:hitopid trial:NO title:title];
+}
 + (void)xhb_observerRemoveExpiredWithForce:(BOOL)force {}
 + (void)xhb_observerRemoveFromCacheWithId:(id)hitopid {}
 
